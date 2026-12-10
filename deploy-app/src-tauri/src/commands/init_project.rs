@@ -6,6 +6,7 @@
 
 use crate::config::project::load_project;
 use crate::types::Project;
+use crate::validate;
 use serde::Deserialize;
 use std::fs;
 use std::path::PathBuf;
@@ -25,6 +26,10 @@ pub struct InitInput {
     pub data_dirs: Option<String>,
     pub auto_secrets: Option<String>,
     pub domain_templates: Option<String>,
+    /// Replace an existing `.deploy/remotes/<env>`. Without it, init refuses
+    /// to clobber an environment that already exists.
+    #[serde(default)]
+    pub overwrite: Option<bool>,
 }
 
 fn err<E: std::fmt::Display>(e: E) -> String { format!("{}", e) }
@@ -50,14 +55,32 @@ fn valid_env(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
+/// Build the `.deploy/remotes/<env>` line `user@host:app.domain` after
+/// validating every part. The CLI reads this file and these values reach
+/// ssh argv, remote paths and Traefik labels, so only `[A-Za-z0-9._-]` is
+/// allowed (no dots in the app name, which is split at the first dot), and
+/// nothing may start with '-'.
+fn remote_line(user: &str, host: &str, app: &str, domain: Option<&str>) -> Result<String, String> {
+    let (user, host, app) = (user.trim(), host.trim(), app.trim());
+    validate::ssh_token("SSH user", user)?;
+    validate::ssh_token("SSH host", host)?;
+    validate::app_name(app)?;
+    let app_part = match domain.map(str::trim) {
+        Some(d) if !d.is_empty() => {
+            validate::domain(d)?;
+            format!("{}.{}", app, d)
+        }
+        _ => app.to_string(),
+    };
+    Ok(format!("{}@{}:{}\n", user, host, app_part))
+}
+
 #[tauri::command]
 pub fn init_project(input: InitInput) -> Result<Project, String> {
     if !valid_env(&input.env_name) {
         return Err("env name must be lowercase letters, digits, or hyphens; start with a letter".into());
     }
-    if input.ssh_user.trim().is_empty() { return Err("ssh user required".into()); }
-    if input.ssh_host.trim().is_empty() { return Err("ssh host required".into()); }
-    if input.app_name.trim().is_empty() { return Err("app name required".into()); }
+    let remote_content = remote_line(&input.ssh_user, &input.ssh_host, &input.app_name, input.domain.as_deref())?;
 
     let project_dir = PathBuf::from(&input.project_path);
     if !project_dir.is_dir() {
@@ -65,6 +88,10 @@ pub fn init_project(input: InitInput) -> Result<Project, String> {
     }
 
     let deploy_dir = project_dir.join(".deploy");
+    let remote_path = deploy_dir.join("remotes").join(&input.env_name);
+    if remote_path.exists() && input.overwrite != Some(true) {
+        return Err(format!("An environment named '{}' already exists.", input.env_name));
+    }
     fs::create_dir_all(deploy_dir.join("remotes")).map_err(err)?;
     fs::create_dir_all(deploy_dir.join("cache")).map_err(err)?;
     fs::create_dir_all(deploy_dir.join("infra")).map_err(err)?;
@@ -101,13 +128,6 @@ pub fn init_project(input: InitInput) -> Result<Project, String> {
         fs::write(&config_path, config).map_err(err)?;
     }
 
-    // Remote file format: user@host:app-name.domain (domain may be empty).
-    let app_part = match input.domain.as_deref() {
-        Some(d) if !d.is_empty() => format!("{}.{}", input.app_name, d),
-        _ => input.app_name.clone(),
-    };
-    let remote_content = format!("{}@{}:{}\n", input.ssh_user, input.ssh_host, app_part);
-    let remote_path = deploy_dir.join("remotes").join(&input.env_name);
     fs::write(&remote_path, remote_content).map_err(err)?;
 
     load_project(&project_dir).map_err(|e| format!("{:#}", e))
@@ -133,11 +153,7 @@ pub fn update_remote(input: UpdateRemoteInput) -> Result<Project, String> {
     if !remote_path.exists() {
         return Err(format!("remote '{}' does not exist", input.env_name));
     }
-    let app_part = match input.domain.as_deref() {
-        Some(d) if !d.is_empty() => format!("{}.{}", input.app_name, d),
-        _ => input.app_name.clone(),
-    };
-    let content = format!("{}@{}:{}\n", input.ssh_user, input.ssh_host, app_part);
+    let content = remote_line(&input.ssh_user, &input.ssh_host, &input.app_name, input.domain.as_deref())?;
     fs::write(&remote_path, content).map_err(err)?;
     load_project(&project_dir).map_err(|e| format!("{:#}", e))
 }
@@ -150,6 +166,18 @@ mod tests {
     fn quotes_values_so_bash_keeps_them_literal() {
         assert_eq!(sh_quote("CB=https://${DOMAIN}/cb"), "'CB=https://${DOMAIN}/cb'");
         assert_eq!(sh_quote("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn remote_line_validates_parts() {
+        assert_eq!(remote_line("deploy", "1.2.3.4", "app", Some("example.com")).unwrap(), "deploy@1.2.3.4:app.example.com\n");
+        assert_eq!(remote_line(" deploy ", "host", "app", Some("")).unwrap(), "deploy@host:app\n");
+        assert!(remote_line("-oProxyCommand=x", "h", "app", None).is_err());
+        assert!(remote_line("u", "h:22", "app", None).is_err());
+        assert!(remote_line("u", "h", "my.app", None).is_err());
+        assert!(remote_line("u", "h", "app", Some("x.com\nEVIL=1")).is_err());
+        assert!(remote_line("u@x", "h", "app", None).is_err());
+        assert!(remote_line("", "h", "app", None).is_err());
     }
 
     #[test]

@@ -46,6 +46,16 @@ pub fn match_error(text: &str) -> Option<BishopError> {
     None
 }
 
+/// Match a deploy/step log. The failure that ended the run is near the end,
+/// while earlier lines can contain harmless errors (retries, warnings), so
+/// try the last 50 lines first and only then the whole log.
+pub fn match_log_error(log: &str) -> Option<BishopError> {
+    let tail = tail_lines(log, 50);
+    match_error(&tail).or_else(|| {
+        if tail.len() < log.len() { match_error(log) } else { None }
+    })
+}
+
 struct CatalogEntry {
     code: &'static str,
     pattern: Lazy<Regex>,
@@ -198,6 +208,26 @@ static CATALOG: Lazy<Vec<CatalogEntry>> = Lazy::new(|| vec![
 #[cfg(test)]
 mod health_tests {
     use super::*;
+
+    #[test]
+    fn log_matching_prefers_the_tail() {
+        let mut log = String::from("bind: address already in use (retrying)\n");
+        for i in 0..100 { log.push_str(&format!("step {}\n", i)); }
+        log.push_str("no space left on device\n");
+        assert_eq!(match_log_error(&log).unwrap().code, "DISK_FULL");
+        // Falls back to the whole log when the tail has nothing.
+        let mut log2 = String::from("no space left on device\n");
+        for i in 0..100 { log2.push_str(&format!("step {}\n", i)); }
+        assert_eq!(match_log_error(&log2).unwrap().code, "DISK_FULL");
+    }
+
+    #[test]
+    fn matches_raw_ssh_stderr() {
+        let raw = "deploy@1.2.3.4: Permission denied (publickey,password).";
+        assert_eq!(match_error(raw).unwrap().code, "SSH_PERMISSION_DENIED");
+        let raw = "ssh: Could not resolve hostname nope.invalid: nodename nor servname provided";
+        assert_eq!(match_error(raw).unwrap().code, "SSH_HOST_UNREACHABLE");
+    }
 
     #[test]
     fn matches_unhealthy_deploy_before_errors_in_app_logs() {

@@ -1,22 +1,20 @@
 //! Health check runner — shells out to `./deploy check <env>` and streams
 //! output. No history recording; this is transient read-only diagnostics.
+//!
+//! Events: `health:<id>` (one or more lines joined by `\n`),
+//! `health:<id>:done` with `{ ok, code }`.
 
 use crate::config::project::load_project;
 use crate::deploy_script;
-use parking_lot::Mutex;
-use std::collections::HashMap;
+use crate::runner::{self, ScriptRun};
+use crate::stream::{self, CancelMap};
+use crate::validate;
 use std::path::PathBuf;
-use std::process::Stdio;
-use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
-use tokio::io::AsyncBufReadExt;
-use tokio::process::Command;
-use tokio::sync::oneshot;
-use uuid::Uuid;
 
 #[derive(Default)]
 pub struct CheckStreams {
-    inner: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
+    cancels: CancelMap,
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -28,7 +26,9 @@ pub async fn start_health_check(
     streams: State<'_, CheckStreams>,
     project_path: String,
     env: String,
+    stream_id: Option<String>,
 ) -> Result<String, String> {
+    let stream_id = validate::stream_id(stream_id)?;
     let project_dir = PathBuf::from(&project_path);
     let script = deploy_script::resolve(&app, &project_dir)
         .map_err(|e| format!("{:#}", e))?;
@@ -37,70 +37,21 @@ pub async fn start_health_check(
         return Err(format!("environment '{}' not found", env));
     }
 
-    let stream_id = Uuid::new_v4().to_string();
     let event = format!("health:{}", stream_id);
     let done_event = format!("health:{}:done", stream_id);
-
-    let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
-    streams.inner.lock().insert(stream_id.clone(), cancel_tx);
+    let (cancel_rx, registration) = streams.cancels.register(&stream_id)?;
 
     let app_handle = app.clone();
     tokio::spawn(async move {
-        let mut child = match Command::new(&script)
-            .env("PATH", crate::shell_path::get())
-            .arg("check")
-            .arg(&env)
-            .current_dir(&project_dir)
-            .env("DEPLOY_PROJECT_ROOT", &project_dir)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = app_handle.emit(&event, format!("[spawn error: {}]", e));
-                let _ = app_handle.emit(&done_event, CheckDone { ok: false, code: None });
-                return;
-            }
-        };
-
-        let stdout = child.stdout.take().expect("piped stdout");
-        let stderr = child.stderr.take().expect("piped stderr");
-
-        let app1 = app_handle.clone(); let e1 = event.clone();
-        let t1 = tokio::spawn(async move {
-            let mut reader = tokio::io::BufReader::new(stdout);
-            loop {
-                let mut line = String::new();
-                match reader.read_line(&mut line).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => { trim_eol(&mut line); let _ = app1.emit(&e1, line); }
-                }
-            }
-        });
-        let app2 = app_handle.clone(); let e2 = event.clone();
-        let t2 = tokio::spawn(async move {
-            let mut reader = tokio::io::BufReader::new(stderr);
-            loop {
-                let mut line = String::new();
-                match reader.read_line(&mut line).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => { trim_eol(&mut line); let _ = app2.emit(&e2, line); }
-                }
-            }
-        });
-
-        let status = tokio::select! {
-            _ = cancel_rx => { let _ = child.start_kill(); child.wait().await.ok() }
-            s = child.wait() => s.ok(),
-        };
-        let _ = t1.await; let _ = t2.await;
-
-        let ok = status.as_ref().map(|s| s.success()).unwrap_or(false);
-        let code = status.and_then(|s| s.code());
-        let _ = app_handle.emit(&done_event, CheckDone { ok, code });
+        let _registration = registration;
+        let outcome = runner::run(ScriptRun {
+            program: script,
+            args: vec!["check".into(), env],
+            cwd: project_dir,
+            envs: vec![],
+            capture_log: false,
+        }, stream::event_sink(&app_handle, event), cancel_rx).await;
+        let _ = app_handle.emit(&done_event, CheckDone { ok: outcome.ok(), code: outcome.code() });
     });
 
     Ok(stream_id)
@@ -108,11 +59,6 @@ pub async fn start_health_check(
 
 #[tauri::command]
 pub async fn cancel_health_check(streams: State<'_, CheckStreams>, stream_id: String) -> Result<(), String> {
-    if let Some(tx) = streams.inner.lock().remove(&stream_id) { let _ = tx.send(()); }
+    streams.cancels.cancel(&stream_id);
     Ok(())
-}
-
-fn trim_eol(s: &mut String) {
-    if s.ends_with('\n') { s.pop(); }
-    if s.ends_with('\r') { s.pop(); }
 }

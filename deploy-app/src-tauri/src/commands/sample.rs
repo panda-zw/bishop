@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::process::Command;
 
 /// The curated Bishop starter. Publicly cloneable over HTTPS so no auth is
@@ -39,7 +40,10 @@ pub async fn clone_sample(dest_parent: String, folder_name: String) -> Result<St
         ));
     }
 
-    run_git(&["clone", "--depth", "1", STARTER_URL, dest.to_str().unwrap()]).await?;
+    let dest_str = dest
+        .to_str()
+        .ok_or_else(|| format!("{} isn't a valid UTF-8 path; pick another folder", dest.display()))?;
+    run_git(&["clone", "--depth", "1", "--", STARTER_URL, dest_str]).await?;
 
     // Drop the starter's git history — the user's project shouldn't inherit
     // the starter's commits. Their first `git init` starts fresh.
@@ -48,15 +52,26 @@ pub async fn clone_sample(dest_parent: String, folder_name: String) -> Result<St
     Ok(dest.to_string_lossy().to_string())
 }
 
+/// Give up on a clone that takes longer than this (stalled network).
+const GIT_TIMEOUT: Duration = Duration::from_secs(180);
+
 async fn run_git(args: &[&str]) -> Result<(), String> {
-    let output = Command::new("git")
+    let child = Command::new("git")
         .env("PATH", crate::shell_path::get())
+        // Never wait for a credential prompt nobody can see.
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
         .args(args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
-        .await
+        .kill_on_drop(true)
+        .spawn()
         .map_err(|e| format!("failed to spawn git: {}", e))?;
+    let output = tokio::time::timeout(GIT_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| format!("git {} timed out after {}s", args.join(" "), GIT_TIMEOUT.as_secs()))?
+        .map_err(|e| format!("git failed: {}", e))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("git {}: {}", args.join(" "), stderr.trim()));

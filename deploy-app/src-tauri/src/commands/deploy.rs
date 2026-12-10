@@ -2,8 +2,10 @@
 //!
 //! Deploy shells out to the project's `./deploy <env>` script (we don't reimplement
 //! it — the script is the canonical engine). Stdout+stderr are merged and streamed
-//! as `deploy:<stream_id>` Tauri events. A final `deploy:<stream_id>:done` event
-//! carries the exit status.
+//! as `deploy:<stream_id>` Tauri events (several lines per event, joined by `\n`).
+//! A final `deploy:<stream_id>:done` event carries the exit status.
+//!
+//! Only one deploy per (project, env) runs at a time.
 //!
 //! Restart hits the remote directly via SSH, matching the CLI's restart command.
 
@@ -12,23 +14,48 @@ use crate::config::project::load_project;
 use crate::db::Db;
 use crate::deploy_script;
 use crate::errors;
+use crate::runner::{self, ScriptRun};
 use crate::ssh;
+use crate::stream::{self, CancelMap};
+use crate::validate;
 use chrono::Utc;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_notification::NotificationExt;
-use tokio::io::AsyncBufReadExt;
-use tokio::process::Command;
-use tokio::sync::oneshot;
-use uuid::Uuid;
+
+type ActiveSet = Arc<Mutex<HashSet<(String, String)>>>;
 
 #[derive(Default)]
 pub struct DeployStreams {
-    inner: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
+    cancels: CancelMap,
+    /// `(canonical project path, env)` pairs with a deploy in flight.
+    active: ActiveSet,
+}
+
+/// Holds a `(project, env)` slot in [`DeployStreams::active`] and frees it
+/// when the deploy task ends (however it ends).
+struct ActiveDeploy {
+    set: ActiveSet,
+    key: (String, String),
+}
+
+impl ActiveDeploy {
+    fn claim(set: &ActiveSet, project: &str, env: &str) -> Result<Self, String> {
+        let key = (project.to_string(), env.to_string());
+        if !set.lock().insert(key.clone()) {
+            return Err(format!("A deploy to {} is already running.", env));
+        }
+        Ok(Self { set: set.clone(), key })
+    }
+}
+
+impl Drop for ActiveDeploy {
+    fn drop(&mut self) {
+        self.set.lock().remove(&self.key);
+    }
 }
 
 #[tauri::command]
@@ -37,7 +64,9 @@ pub async fn start_deploy(
     streams: State<'_, DeployStreams>,
     project_path: String,
     env: String,
+    stream_id: Option<String>,
 ) -> Result<String, String> {
+    let stream_id = validate::stream_id(stream_id)?;
     let project_dir = PathBuf::from(&project_path);
     let script = deploy_script::resolve(&app, &project_dir)
         .map_err(|e| format!("{:#}", e))?;
@@ -47,14 +76,13 @@ pub async fn start_deploy(
     if !proj.remotes.iter().any(|e| e.name == env) {
         return Err(format!("environment '{}' not found", env));
     }
+    let active = ActiveDeploy::claim(&streams.active, &proj.path, &env)?;
 
-    let stream_id = Uuid::new_v4().to_string();
     let event = format!("deploy:{}", stream_id);
     let done_event = format!("deploy:{}:done", stream_id);
     let error_event = format!("deploy:{}:error", stream_id);
 
-    let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
-    streams.inner.lock().insert(stream_id.clone(), cancel_tx);
+    let (cancel_rx, registration) = streams.cancels.register(&stream_id)?;
 
     let started_at = Utc::now();
     let actor = audit::actor_id();
@@ -70,87 +98,25 @@ pub async fn start_deploy(
         "deploy_id": deploy_id,
     }));
 
-    let log_buf: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
-
     let app_handle = app.clone();
-    let log_buf_c = log_buf.clone();
     tokio::spawn(async move {
-        let mut child = match Command::new(&script)
-            .env("PATH", crate::shell_path::get())
-            .arg(&env)
-            .current_dir(&project_dir)
-            .env("DEPLOY_PROJECT_ROOT", &project_dir)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = app_handle.emit(&event, format!("[spawn error: {}]", e));
-                let _ = app_handle.emit(&done_event, DeployDone { ok: false, code: None });
-                return;
-            }
-        };
+        let _active = active;
+        let _registration = registration;
+        let outcome = runner::run(ScriptRun {
+            program: script,
+            args: vec![env.clone()],
+            cwd: project_dir,
+            envs: vec![],
+            capture_log: true,
+        }, stream::event_sink(&app_handle, event), cancel_rx).await;
 
-        let stdout = child.stdout.take().expect("piped stdout");
-        let stderr = child.stderr.take().expect("piped stderr");
-
-        let app_stdout = app_handle.clone();
-        let event_out = event.clone();
-        let buf_out = log_buf_c.clone();
-        let stdout_task = tokio::spawn(async move {
-            let mut reader = tokio::io::BufReader::new(stdout);
-            loop {
-                let mut line = String::new();
-                match reader.read_line(&mut line).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        trim_eol(&mut line);
-                        { let mut b = buf_out.lock(); b.push_str(&line); b.push('\n'); }
-                        let _ = app_stdout.emit(&event_out, line);
-                    }
-                }
-            }
-        });
-
-        let app_stderr = app_handle.clone();
-        let event_err = event.clone();
-        let buf_err = log_buf_c.clone();
-        let stderr_task = tokio::spawn(async move {
-            let mut reader = tokio::io::BufReader::new(stderr);
-            loop {
-                let mut line = String::new();
-                match reader.read_line(&mut line).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        trim_eol(&mut line);
-                        { let mut b = buf_err.lock(); b.push_str(&line); b.push('\n'); }
-                        let _ = app_stderr.emit(&event_err, line);
-                    }
-                }
-            }
-        });
-
-        let mut cancelled = false;
-        let status = tokio::select! {
-            _ = cancel_rx => {
-                cancelled = true;
-                let _ = child.start_kill();
-                child.wait().await.ok()
-            }
-            s = child.wait() => s.ok(),
-        };
-
-        let _ = stdout_task.await;
-        let _ = stderr_task.await;
-
-        let ok = !cancelled && status.as_ref().map(|s| s.success()).unwrap_or(false);
-        let code = status.and_then(|s| s.code());
+        let ok = outcome.ok();
+        let code = outcome.code();
+        let cancelled = outcome.cancelled;
         let status_str = if cancelled { "cancelled" } else if ok { "success" } else { "failed" };
+        // Head + tail capped (see LogCap) so memory, SQLite and IPC stay bounded.
+        let log = outcome.log;
 
-        let log = log_buf_c.lock().clone();
         if let Some(id) = deploy_id {
             if let Err(e) = db.update_finish(id, Utc::now(), status_str, code, &log) {
                 tracing::warn!("failed to record deploy finish: {}", e);
@@ -161,7 +127,7 @@ pub async fn start_deploy(
         // recognize the failure shape. Emits *before* the `done` event so the
         // frontend can stage the banner before marking the task finished.
         if !ok && !cancelled {
-            if let Some(err) = errors::match_error(&log) {
+            if let Some(err) = errors::match_log_error(&log) {
                 audit::audit("deploy.error_matched", serde_json::json!({
                     "deploy_id": deploy_id,
                     "code": err.code,
@@ -186,9 +152,7 @@ pub async fn start_deploy(
 
 #[tauri::command]
 pub async fn cancel_deploy(streams: State<'_, DeployStreams>, stream_id: String) -> Result<(), String> {
-    if let Some(tx) = streams.inner.lock().remove(&stream_id) {
-        let _ = tx.send(());
-    }
+    streams.cancels.cancel(&stream_id);
     Ok(())
 }
 
@@ -204,10 +168,14 @@ pub async fn restart_service(project_path: String, env: String, service: String)
     let prefix = format!("{}-", environment.app_name);
     let service = service.strip_prefix(&prefix).unwrap_or(&service).to_string();
 
+    // `.env` is NOT sourced: it's data, and sourcing it ran any `$()` or
+    // backtick in a value as a shell command on the server. Compose reads the
+    // project's `.env` itself for interpolation, and services get it through
+    // their `env_file`.
     let svc = shell_quote(&service);
     let app_dir = &environment.app_dir;
     let cmd = format!(
-        "cd {dir} && set -a && source .env && set +a && docker compose -f docker-compose.prod.yml restart {svc}",
+        "cd {dir} && docker compose -f docker-compose.prod.yml restart -- {svc}",
         dir = shell_quote(app_dir),
         svc = svc,
     );
@@ -243,12 +211,24 @@ fn notify_deploy_done(app: &AppHandle, env: &str, status: &str) {
     }
 }
 
-fn trim_eol(s: &mut String) {
-    if s.ends_with('\n') { s.pop(); }
-    if s.ends_with('\r') { s.pop(); }
-}
-
 fn shell_quote(s: &str) -> String {
     let escaped = s.replace('\'', "'\\''");
     format!("'{}'", escaped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_deploy_per_project_env() {
+        let set: ActiveSet = Default::default();
+        let a = ActiveDeploy::claim(&set, "/p", "staging").unwrap();
+        let err = ActiveDeploy::claim(&set, "/p", "staging").err().unwrap();
+        assert_eq!(err, "A deploy to staging is already running.");
+        let _other_env = ActiveDeploy::claim(&set, "/p", "production").unwrap();
+        let _other_project = ActiveDeploy::claim(&set, "/q", "staging").unwrap();
+        drop(a);
+        assert!(ActiveDeploy::claim(&set, "/p", "staging").is_ok());
+    }
 }
