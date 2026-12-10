@@ -6,7 +6,9 @@ cache_get() {
   local key="$1"
   local cache_file="${CACHE_DIR}/${ENV_NAME:-_global}"
   if [ -f "$cache_file" ]; then
-    grep "^${key}=" "$cache_file" 2>/dev/null | head -1 | cut -d'=' -f2-
+    # `|| true`: a key that isn't cached yet is not an error (pipefail + set -e
+    # would otherwise abort the caller).
+    grep "^${key}=" "$cache_file" 2>/dev/null | head -1 | cut -d'=' -f2- || true
   fi
 }
 

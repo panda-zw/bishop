@@ -1069,7 +1069,14 @@ cmd_setup_app() {
   # Build .env
   ENV_CONTENT=$(cat "$env_example")
 
-  apply_var() { ENV_CONTENT=$(echo "$ENV_CONTENT" | sed "s|^${1}=.*|${1}=${2}|"); }
+  # Replace KEY=... in ENV_CONTENT with KEY=value. awk with ENVIRON keeps the
+  # value literal: sed would expand `&`, choke on `|` and differ between BSD
+  # and GNU on backslashes.
+  apply_var() {
+    ENV_CONTENT=$(printf '%s\n' "$ENV_CONTENT" | K="$1" V="$2" awk '
+      index($0, ENVIRON["K"] "=") == 1 { print ENVIRON["K"] "=" ENVIRON["V"]; next }
+      { print }')
+  }
 
   # --- Auto-fill known values ---
   apply_var "APP_NAME" "$APP_NAME"
@@ -1155,7 +1162,9 @@ cmd_setup_app() {
 
   # Dynamically prompt for every unfilled value in the template
   local current_section=""
-  while IFS= read -r line; do
+  # Read the template on fd 3: the prompts inside the loop read the user's
+  # answers from stdin, which must not be the template file.
+  while IFS= read -r line <&3; do
     # Track section headers from comments
     if [[ "$line" =~ ^#\ ---\ (.+)\ --- ]]; then
       current_section="${BASH_REMATCH[1]}"
@@ -1186,7 +1195,7 @@ cmd_setup_app() {
 
       prompt_and_apply "$key" "$key"
     fi
-  done < "$env_example"
+  done 3< "$env_example"
 
   echo ""
   info "Deploying to server..."
