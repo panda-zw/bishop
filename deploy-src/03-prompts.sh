@@ -2,9 +2,21 @@
 # Input cache — remembers values between runs
 # ---------------------------------------------------------------------------
 
+# Path of the cache file for the current environment. Refuses environment
+# names that could point outside .deploy/cache (e.g. ../x).
+cache_file_path() {
+  local env="${ENV_NAME:-_global}"
+  if [ "$env" != "_global" ] && ! valid_env_name "$env"; then
+    echo -e "${RED}[ERROR]${NC} Invalid environment name '${env}'" >&2
+    return 1
+  fi
+  printf '%s' "${CACHE_DIR}/${env}"
+}
+
 cache_get() {
   local key="$1"
-  local cache_file="${CACHE_DIR}/${ENV_NAME:-_global}"
+  local cache_file
+  cache_file=$(cache_file_path) || return 0
   if [ -f "$cache_file" ]; then
     # `|| true`: a key that isn't cached yet is not an error (pipefail + set -e
     # would otherwise abort the caller).
@@ -15,7 +27,8 @@ cache_get() {
 cache_set() {
   local key="$1"
   local value="$2"
-  local cache_file="${CACHE_DIR}/${ENV_NAME:-_global}"
+  local cache_file
+  cache_file=$(cache_file_path) || return 0
   mkdir -p "$CACHE_DIR"
   # Remove old entry, append new
   if [ -f "$cache_file" ]; then

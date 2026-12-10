@@ -646,6 +646,9 @@ if [ -z "$COMMAND" ]; then
 
 # With arguments — route directly
 else
+  if [ -n "$ENV_NAME" ]; then
+    require_valid_env_name "$ENV_NAME"
+  fi
   case "$COMMAND" in
     init|setup-github|setup-project) ;;
     setup-server|setup-app|check|logs|status|ssh|env|restart)
@@ -685,14 +688,16 @@ cmd_init() {
 
   echo -e "${BOLD}1. Environment${NC}"
   echo ""
+  # The ENV_NAME answer lives in the global cache file.
+  ENV_NAME=""
   local cached_env=$(cache_get "ENV_NAME")
-  ENV_NAME=$(prompt_required "Environment name (e.g., production, staging)" "$cached_env")
-  cache_set "ENV_NAME" "$ENV_NAME"
+  local env_answer
+  env_answer=$(prompt_required "Environment name (e.g., production, staging)" "$cached_env")
 
-  # Validate
-  if ! echo "$ENV_NAME" | grep -qE '^[a-z][a-z0-9-]*$'; then
-    error "Environment name must be lowercase alphanumeric with hyphens"
-  fi
+  # Validate before it's used in any path
+  require_valid_env_name "$env_answer"
+  cache_set "ENV_NAME" "$env_answer"
+  ENV_NAME="$env_answer"
 
   REMOTE_FILE="${REMOTES_DIR}/${ENV_NAME}"
 
@@ -724,6 +729,8 @@ cmd_init() {
   echo ""
   SSH_USER=$(prompt_cached "SSH_USER" "SSH user" "root")
   SSH_HOST=$(prompt_required_cached "SSH_HOST" "Server IP or hostname")
+  require_valid_remote_part "SSH user" "$SSH_USER" "your answer"
+  require_valid_remote_part "SSH host" "$SSH_HOST" "your answer"
 
   # Test SSH
   echo ""
@@ -755,6 +762,10 @@ cmd_init() {
 
   APP_NAME=$(prompt_cached "APP_NAME" "App name" "$suggested_name")
   APP_NAME=$(echo "$APP_NAME" | tr '[:upper:]' '[:lower:]' | tr '_' '-')
+  case "$APP_NAME" in
+    *.*) error "App name can't contain '.' (it separates the app name from the domain)." ;;
+  esac
+  require_valid_remote_part "app name" "$APP_NAME" "your answer"
   cache_set "APP_NAME" "$APP_NAME"
 
   # -------------------------------------------------------------------------
@@ -770,6 +781,7 @@ cmd_init() {
   APP_DOMAIN=$(prompt_cached "APP_DOMAIN" "Domain (e.g., api.yourdomain.com)")
 
   if [ -n "$APP_DOMAIN" ]; then
+    require_valid_remote_part "domain" "$APP_DOMAIN" "your answer"
     # Check DNS
     local resolved_ip=$(dig +short "$APP_DOMAIN" 2>/dev/null | head -1)
     if [ "$resolved_ip" = "$SSH_HOST" ]; then
@@ -1662,6 +1674,14 @@ cmd_setup_github() {
       local remote_raw=$(cat "$f" | tr -d '[:space:]')
       local ssh_part="${remote_raw%%:*}"
       local server_key="${ssh_part}"
+      case "$ssh_part" in
+        *@*) ;;
+        *) warn "Skipping $(basename "$f"): expected user@host:app"; continue ;;
+      esac
+      if ! valid_remote_part "${ssh_part%%@*}" || ! valid_remote_part "${ssh_part#*@}"; then
+        warn "Skipping $(basename "$f"): invalid user or host '${ssh_part}'"
+        continue
+      fi
 
       # Skip if already done this server
       if echo "$servers_done" | grep -qF "$server_key"; then

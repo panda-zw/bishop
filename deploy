@@ -83,9 +83,21 @@ load_config
 # Input cache — remembers values between runs
 # ---------------------------------------------------------------------------
 
+# Path of the cache file for the current environment. Refuses environment
+# names that could point outside .deploy/cache (e.g. ../x).
+cache_file_path() {
+  local env="${ENV_NAME:-_global}"
+  if [ "$env" != "_global" ] && ! valid_env_name "$env"; then
+    echo -e "${RED}[ERROR]${NC} Invalid environment name '${env}'" >&2
+    return 1
+  fi
+  printf '%s' "${CACHE_DIR}/${env}"
+}
+
 cache_get() {
   local key="$1"
-  local cache_file="${CACHE_DIR}/${ENV_NAME:-_global}"
+  local cache_file
+  cache_file=$(cache_file_path) || return 0
   if [ -f "$cache_file" ]; then
     # `|| true`: a key that isn't cached yet is not an error (pipefail + set -e
     # would otherwise abort the caller).
@@ -96,7 +108,8 @@ cache_get() {
 cache_set() {
   local key="$1"
   local value="$2"
-  local cache_file="${CACHE_DIR}/${ENV_NAME:-_global}"
+  local cache_file
+  cache_file=$(cache_file_path) || return 0
   mkdir -p "$CACHE_DIR"
   # Remove old entry, append new
   if [ -f "$cache_file" ]; then
@@ -249,14 +262,58 @@ pick_environment() {
 # Parse remote file into variables
 # =============================================================================
 
+# Environment names become file names (.deploy/remotes/<env>,
+# .deploy/cache/<env>) and image tags, so keep them to lowercase letters,
+# digits and hyphens. The case patterns spell the letters out: bracket ranges
+# like [a-z] depend on the locale.
+valid_env_name() {
+  case "$1" in
+    [abcdefghijklmnopqrstuvwxyz]*) ;;
+    *) return 1 ;;
+  esac
+  case "$1" in
+    *[!abcdefghijklmnopqrstuvwxyz0123456789-]*) return 1 ;;
+  esac
+  return 0
+}
+
+require_valid_env_name() {
+  valid_env_name "$1" \
+    || error "Invalid environment name '$1'. Use lowercase letters, digits and hyphens, starting with a letter (e.g. production, staging-2)."
+}
+
+# User, host, app name and domain go into ssh destinations and remote shell
+# commands. Only plain names are allowed: a leading '-' would be read as an
+# ssh option (e.g. -oProxyCommand=...), and quotes, spaces or '$' would run
+# as shell on the server.
+valid_remote_part() {
+  case "$1" in
+    ""|-*) return 1 ;;
+    *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]*) return 1 ;;
+  esac
+  return 0
+}
+
+# Usage: require_valid_remote_part <label> <value> <where>
+require_valid_remote_part() {
+  valid_remote_part "$2" \
+    || error "Invalid ${1} '${2}' in ${3}. Only letters, digits, '.', '_' and '-' are allowed, and it can't start with '-'."
+}
+
 parse_remote() {
+  require_valid_env_name "$ENV_NAME"
   REMOTE_FILE="${REMOTES_DIR}/${ENV_NAME}"
 
   if [ ! -f "$REMOTE_FILE" ]; then
     error "Remote '${ENV_NAME}' not found. Run: ./deploy init"
   fi
 
-  REMOTE_RAW=$(cat "$REMOTE_FILE" | tr -d '[:space:]')
+  REMOTE_RAW=$(tr -d '[:space:]' < "$REMOTE_FILE")
+
+  case "$REMOTE_RAW" in
+    *@*:*) ;;
+    *) error "Remote '${ENV_NAME}' should look like user@host:app-name.domain (got '${REMOTE_RAW}'). Fix .deploy/remotes/${ENV_NAME}." ;;
+  esac
 
   SSH_PART="${REMOTE_RAW%%:*}"
   APP_PART="${REMOTE_RAW#*:}"
@@ -269,6 +326,14 @@ parse_remote() {
 
   if [ "$APP_NAME" = "$APP_PART" ]; then
     APP_DOMAIN=""
+  fi
+
+  local where=".deploy/remotes/${ENV_NAME}"
+  require_valid_remote_part "SSH user" "$SSH_USER" "$where"
+  require_valid_remote_part "SSH host" "$SSH_HOST" "$where"
+  require_valid_remote_part "app name" "$APP_NAME" "$where"
+  if [ -n "$APP_DOMAIN" ]; then
+    require_valid_remote_part "domain" "$APP_DOMAIN" "$where"
   fi
 
   APP_DIR="/opt/apps/${APP_NAME}"
@@ -935,6 +1000,9 @@ if [ -z "$COMMAND" ]; then
 
 # With arguments — route directly
 else
+  if [ -n "$ENV_NAME" ]; then
+    require_valid_env_name "$ENV_NAME"
+  fi
   case "$COMMAND" in
     init|setup-github|setup-project) ;;
     setup-server|setup-app|check|logs|status|ssh|env|restart)
@@ -974,14 +1042,16 @@ cmd_init() {
 
   echo -e "${BOLD}1. Environment${NC}"
   echo ""
+  # The ENV_NAME answer lives in the global cache file.
+  ENV_NAME=""
   local cached_env=$(cache_get "ENV_NAME")
-  ENV_NAME=$(prompt_required "Environment name (e.g., production, staging)" "$cached_env")
-  cache_set "ENV_NAME" "$ENV_NAME"
+  local env_answer
+  env_answer=$(prompt_required "Environment name (e.g., production, staging)" "$cached_env")
 
-  # Validate
-  if ! echo "$ENV_NAME" | grep -qE '^[a-z][a-z0-9-]*$'; then
-    error "Environment name must be lowercase alphanumeric with hyphens"
-  fi
+  # Validate before it's used in any path
+  require_valid_env_name "$env_answer"
+  cache_set "ENV_NAME" "$env_answer"
+  ENV_NAME="$env_answer"
 
   REMOTE_FILE="${REMOTES_DIR}/${ENV_NAME}"
 
@@ -1013,6 +1083,8 @@ cmd_init() {
   echo ""
   SSH_USER=$(prompt_cached "SSH_USER" "SSH user" "root")
   SSH_HOST=$(prompt_required_cached "SSH_HOST" "Server IP or hostname")
+  require_valid_remote_part "SSH user" "$SSH_USER" "your answer"
+  require_valid_remote_part "SSH host" "$SSH_HOST" "your answer"
 
   # Test SSH
   echo ""
@@ -1044,6 +1116,10 @@ cmd_init() {
 
   APP_NAME=$(prompt_cached "APP_NAME" "App name" "$suggested_name")
   APP_NAME=$(echo "$APP_NAME" | tr '[:upper:]' '[:lower:]' | tr '_' '-')
+  case "$APP_NAME" in
+    *.*) error "App name can't contain '.' (it separates the app name from the domain)." ;;
+  esac
+  require_valid_remote_part "app name" "$APP_NAME" "your answer"
   cache_set "APP_NAME" "$APP_NAME"
 
   # -------------------------------------------------------------------------
@@ -1059,6 +1135,7 @@ cmd_init() {
   APP_DOMAIN=$(prompt_cached "APP_DOMAIN" "Domain (e.g., api.yourdomain.com)")
 
   if [ -n "$APP_DOMAIN" ]; then
+    require_valid_remote_part "domain" "$APP_DOMAIN" "your answer"
     # Check DNS
     local resolved_ip=$(dig +short "$APP_DOMAIN" 2>/dev/null | head -1)
     if [ "$resolved_ip" = "$SSH_HOST" ]; then
@@ -1951,6 +2028,14 @@ cmd_setup_github() {
       local remote_raw=$(cat "$f" | tr -d '[:space:]')
       local ssh_part="${remote_raw%%:*}"
       local server_key="${ssh_part}"
+      case "$ssh_part" in
+        *@*) ;;
+        *) warn "Skipping $(basename "$f"): expected user@host:app"; continue ;;
+      esac
+      if ! valid_remote_part "${ssh_part%%@*}" || ! valid_remote_part "${ssh_part#*@}"; then
+        warn "Skipping $(basename "$f"): invalid user or host '${ssh_part}'"
+        continue
+      fi
 
       # Skip if already done this server
       if echo "$servers_done" | grep -qF "$server_key"; then
