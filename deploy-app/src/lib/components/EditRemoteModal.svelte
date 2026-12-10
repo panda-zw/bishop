@@ -6,6 +6,8 @@
   import Button from "./ui/Button.svelte";
   import Input from "./ui/Input.svelte";
   import Field from "./ui/Field.svelte";
+  import { confirmDialog, confirmDiscard } from "../confirm.svelte";
+  import { errText } from "../errors";
 
   interface Props {
     project: Project;
@@ -28,7 +30,29 @@
   let busy = $state(false);
   let error = $state<string | null>(null);
 
+  const dirty = $derived(
+    !busy && (
+      sshUser.trim() !== env.ssh_user || sshHost.trim() !== env.ssh_host ||
+      appName.trim() !== env.app_name || domain.trim() !== (env.domain ?? "")
+    ),
+  );
+
+  async function cancel() {
+    if (dirty && !(await confirmDiscard())) return;
+    onClose();
+  }
+
   async function save() {
+    if (appName.trim() !== env.app_name) {
+      const ok = await confirmDialog.ask({
+        title: "Change the app name on the server?",
+        message: `Containers and folders on the server are named after "${env.app_name}". If you rename it, the app already running there keeps its old name and Bishop will no longer see or manage it. The next deploy creates a second copy under "${appName.trim()}".`,
+        confirmLabel: "Rename anyway",
+        cancelLabel: "Keep current name",
+        destructive: true,
+      });
+      if (!ok) return;
+    }
     busy = true; error = null;
     try {
       const updated = await api.updateRemote({
@@ -49,14 +73,14 @@
       }
       onClose();
     } catch (e) {
-      error = String(e);
+      error = errText(e);
     } finally {
       busy = false;
     }
   }
 </script>
 
-<Modal title="Edit remote — {env.name}" {onClose}>
+<Modal title="Edit server settings — {env.name}" {onClose} {dirty}>
   <div class="p-5 space-y-4">
     <div class="grid grid-cols-2 gap-4">
       <Field label="SSH user" hint="The account you log in as on the server.">
@@ -77,7 +101,7 @@
     {/if}
   </div>
   {#snippet footer()}
-    <Button size="sm" variant="outline" onclick={onClose} disabled={busy}>Cancel</Button>
+    <Button size="sm" variant="outline" onclick={cancel} disabled={busy}>Cancel</Button>
     <Button size="sm" disabled={busy || !sshHost || !appName} onclick={save}>
       {busy ? "Saving…" : "Save"}
     </Button>

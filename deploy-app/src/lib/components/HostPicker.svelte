@@ -3,9 +3,14 @@
   import { terminals } from "../terminals.svelte";
   import { app } from "../stores.svelte";
   import type { TerminalTarget } from "../types";
+  import { parseHostInput } from "../hostparse";
 
-  interface Props { onPick: () => void }
-  let { onPick }: Props = $props();
+  interface Props {
+    onPick: () => void;
+    /// Called on Escape when there's nothing to clear (closes the picker overlay).
+    onCancel?: () => void;
+  }
+  let { onPick, onCancel }: Props = $props();
 
   let query = $state("");
   let customInput = $state("");
@@ -30,23 +35,63 @@
     onPick();
   }
 
-  function parseCustom(input: string): TerminalTarget | null {
-    const s = input.trim();
-    if (!s) return null;
-    if (s.includes("@")) {
-      const [user, host] = s.split("@", 2);
-      if (!user || !host) return null;
-      return { user, host };
-    }
-    return { alias: s };
+  /// Accepts "user@host", "user@host:2222", "host:2222", an ssh alias, or a
+  /// pasted "ssh root@1.2.3.4 -p 2222" command.
+  function parseCustom(input: string): { target: TerminalTarget; label: string } | null {
+    const p = parseHostInput(input);
+    if (!p) return null;
+    if (p.alias) return { target: { alias: p.alias }, label: p.alias };
+    const user = p.user ?? "root";
+    const host = p.host!;
+    const label = `${user}@${host}${p.port ? `:${p.port}` : ""}`;
+    return {
+      target: { user, host, port: p.port ?? null, identity: p.identity ?? null },
+      label,
+    };
   }
 
+  const customProblem = $derived(customInput.trim() && !parseCustom(customInput)
+    ? "That doesn't look like a server address. Try user@host, user@host:port, or an SSH name."
+    : null);
+
   function openCustom() {
-    const target = parseCustom(customInput);
-    if (!target) return;
-    const label = target.alias ?? `${target.user}@${target.host}`;
-    open(target, label, label);
+    const parsed = parseCustom(customInput);
+    if (!parsed) return;
+    open(parsed.target, parsed.label, parsed.label);
     customInput = "";
+  }
+
+  /// Everything currently visible, in display order — Enter opens the first.
+  const visible = $derived.by(() => {
+    const out: { target: TerminalTarget; label: string; subtitle: string }[] = [];
+    if (!query.trim() || /local|shell|here/i.test(query)) {
+      out.push({ target: { local: true }, label: "Local shell", subtitle: "~" });
+    }
+    for (const h of [...groups.saved, ...groups.remotes, ...groups.sshConfig]) {
+      if (matches(h)) {
+        out.push({
+          target: h.target,
+          label: h.source === "remote" ? `${h.meta ?? h.label} · ${h.label}` : h.label,
+          subtitle: h.subtitle || h.label,
+        });
+      }
+    }
+    return out;
+  });
+
+  function onSearchKey(e: KeyboardEvent) {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      const first = visible[0];
+      if (first && query.trim()) { open(first.target, first.label, first.subtitle); return; }
+      if (!first && query.trim()) {
+        const parsed = parseCustom(query);
+        if (parsed) open(parsed.target, parsed.label, parsed.label);
+      }
+    } else if (e.key === "Escape") {
+      if (query) { e.preventDefault(); e.stopPropagation(); query = ""; }
+      else if (onCancel) { e.preventDefault(); e.stopPropagation(); onCancel(); }
+    }
   }
 
   /// Drop subtitle when it duplicates the label (e.g. ssh_config hosts
@@ -68,7 +113,9 @@
       type="text"
       placeholder="Search saved, remotes, ssh config…"
       class="w-full h-8 rounded-md border border-input bg-background px-3 text-xs placeholder:text-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+      aria-label="Search hosts"
       bind:value={query}
+      onkeydown={onSearchKey}
     />
   </div>
   <div class="flex-1 overflow-auto p-1">
@@ -199,22 +246,28 @@
       <form class="flex gap-2" onsubmit={(e) => { e.preventDefault(); openCustom(); }}>
         <input
           type="text"
-          placeholder="user@host or ssh alias"
+          placeholder="user@host, user@host:port, or ssh root@1.2.3.4 -p 2222"
+          aria-label="Server address or SSH command"
+          aria-invalid={customProblem ? "true" : undefined}
           class="flex-1 h-8 rounded-md border border-input bg-background px-3 text-xs font-mono placeholder:text-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
           bind:value={customInput}
+          onkeydown={(e) => { if (e.key === "Escape" && onCancel) { e.preventDefault(); e.stopPropagation(); onCancel(); } }}
         />
         <button
           type="submit"
           class="h-8 px-3 rounded-md text-xs bg-primary text-primary-foreground disabled:opacity-50"
-          disabled={!customInput.trim()}
+          disabled={!customInput.trim() || !!customProblem}
         >Connect</button>
       </form>
+      {#if customProblem}
+        <div class="pt-1.5 text-[11px] text-err" role="alert">{customProblem}</div>
+      {/if}
     </div>
   </div>
 
   <!-- Footer: discover rename + enter hint -->
   <div class="px-3 py-2 border-t border-border text-[11px] text-muted flex items-center justify-between">
     <span>Tip: double-click a tab to rename it</span>
-    <span class="font-mono text-[10px] text-muted/80">↵ open · esc close</span>
+    <span class="font-mono text-[10px] text-muted">↵ open first match · esc {onCancel ? "close" : "clear"}</span>
   </div>
 </div>
