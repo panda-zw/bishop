@@ -626,7 +626,7 @@ cmd_setup_project() {
       | grep -v '^#' \
       | grep -v 'DB_PASSWORD\|REDIS_PASSWORD' \
       | cut -d'=' -f1 \
-      | tr '\n' ' ')
+      | tr '\n' ' ' || true)
     if [ -n "$suggested_secrets" ]; then
       info "Detected from .env.example: ${suggested_secrets}"
     fi
@@ -2661,7 +2661,7 @@ cmd_check() {
 
     # SSL certificate check
     local ssl_expiry
-    ssl_expiry=$(echo | openssl s_client -servername "$APP_DOMAIN" -connect "${APP_DOMAIN}:443" 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
+    ssl_expiry=$(echo | openssl s_client -servername "$APP_DOMAIN" -connect "${APP_DOMAIN}:443" 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2 || true)
     if [ -n "$ssl_expiry" ]; then
       check_pass "SSL certificate valid until: ${ssl_expiry}"
     else
@@ -2689,7 +2689,7 @@ cmd_check() {
   local mem_info
   mem_info=$(remote "free -m | awk '/^Mem:/ {printf \"%dMB / %dMB (%d%%)\", \$3, \$2, \$3*100/\$2}'" || echo "unknown")
   local mem_pct
-  mem_pct=$(echo "$mem_info" | grep -oE '[0-9]+%' | tr -d '%')
+  mem_pct=$(echo "$mem_info" | grep -oE '[0-9]+%' | tr -d '%' || true)
   if [ "$mem_pct" -lt 80 ] 2>/dev/null; then
     check_pass "Memory: ${mem_info}"
   elif [ "$mem_pct" -lt 90 ] 2>/dev/null; then
