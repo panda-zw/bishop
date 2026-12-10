@@ -18,6 +18,10 @@ cmd_setup_project() {
   echo ""
   local port
   port=$(prompt_default "App port" "${APP_PORT}")
+  # Written unquoted into .deploy/config, which is sourced as bash.
+  case "$port" in
+    ""|*[!0123456789]*) error "App port must be a number (got '${port}')." ;;
+  esac
 
   # --- Health check ---
   echo ""
