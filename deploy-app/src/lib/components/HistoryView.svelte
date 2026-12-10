@@ -6,6 +6,7 @@
   import Button from "./ui/Button.svelte";
   import { dashActions } from "../stores.svelte";
   import { explainError } from "../errors";
+  import { tasks } from "../tasks.svelte";
 
   interface Props {
     projectPath: string;
@@ -25,8 +26,12 @@
   async function load() {
     loading = rows.length === 0;
     try {
+      const prev = rows.find(r => r.id === selectedId)?.status;
       rows = await api.listDeploys(projectPath, env);
       error = null;
+      // The selected deploy just finished: its saved log exists now.
+      const now = rows.find(r => r.id === selectedId)?.status;
+      if (selectedId !== null && prev === "running" && now && now !== "running") void viewLog(selectedId);
       // Open the newest run's log so the tab never starts blank.
       if (selectedId === null && rows.length > 0) void viewLog(rows[0].id);
     } catch (e) {
@@ -41,7 +46,7 @@
     selectedLog = null;
     logLoading = true;
     try {
-      selectedLog = (await api.getDeployLog(id)) ?? "(empty)";
+      selectedLog = (await api.getDeployLog(id)) || "(This deploy didn't print anything.)";
     } catch (e) {
       selectedLog = `Couldn't load this log. ${explainError(e).message}`;
     } finally {
@@ -49,13 +54,31 @@
     }
   }
 
+  const selectedRow = $derived(rows.find(r => r.id === selectedId) ?? null);
+  /// A running deploy's log is only saved when it ends; until then show the
+  /// output Bishop is receiving live.
+  const live = $derived(selectedRow?.status === "running" ? tasks.runningDeploy(projectPath, env) : null);
+  const liveText = $derived(live ? clean(live.lines.join("\n")) : "");
+
+  let logEl = $state<HTMLDivElement | null>(null);
+  let stickToBottom = true;
+  function onLogScroll() {
+    if (!logEl) return;
+    stickToBottom = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 40;
+  }
+  // Follow new live output unless the user scrolled up to read.
+  $effect(() => {
+    void liveText;
+    if (live && logEl && stickToBottom) queueMicrotask(() => { if (logEl) logEl.scrollTop = logEl.scrollHeight; });
+  });
+
   function fmtTime(iso: string) {
     const d = new Date(iso);
     return d.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
   }
 
   function duration(row: DeployRow) {
-    if (!row.finished_at) return "—";
+    if (!row.finished_at) return row.status === "running" ? "In progress" : "—";
     const s = (new Date(row.finished_at).getTime() - new Date(row.started_at).getTime()) / 1000;
     if (s < 60) return `${s.toFixed(0)}s`;
     const m = Math.floor(s / 60); const rem = Math.round(s % 60);
@@ -154,9 +177,25 @@
         {/each}
       {/if}
     </div>
-    <div class="flex-1 min-w-0 overflow-auto">
+    <div class="flex-1 min-w-0 overflow-auto" bind:this={logEl} onscroll={onLogScroll}>
       {#if selectedId === null}
         <div class="p-5 text-xs text-muted">Select a deploy to view its log.</div>
+      {:else if selectedRow?.status === "running"}
+        {#if live}
+          <div class="sticky top-0 z-10 flex items-center justify-between gap-3 px-4 py-2 border-b border-border bg-card/95 backdrop-blur text-xs">
+            <span class="inline-flex items-center gap-1.5 text-warn font-medium">
+              <span class="w-1.5 h-1.5 rounded-full bg-warn animate-pulse" aria-hidden="true"></span>
+              Live output
+            </span>
+            <Button size="sm" variant="ghost" onclick={() => tasks.show(live.id)}>Open progress window</Button>
+          </div>
+          <pre class="font-mono text-[11px] leading-[18px] px-4 py-3 whitespace-pre-wrap break-words" aria-live="off">{liveText || "Starting…"}</pre>
+        {:else}
+          <div class="p-5 text-xs text-muted leading-relaxed">
+            This deploy is still running, but not from this window, so there's no live output here.
+            Its full log is saved here when it finishes.
+          </div>
+        {/if}
       {:else if logLoading}
         <div class="p-5 text-xs text-muted">Loading log…</div>
       {:else}
