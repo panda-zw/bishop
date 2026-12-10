@@ -2,9 +2,9 @@
  * Opinionated scaffolding templates for docker-compose.prod.yml and Dockerfile.
  *
  * Every template is pre-wired to the Traefik + shared-infra setup that the
- * deploy CLI's setup-server installs: two external networks (`traefik`, `shared`),
+ * deploy CLI's setup-server installs: two external networks (`proxy`, `shared-db`),
  * a Let's Encrypt resolver, TLS on 443, a shared Postgres and Redis living on
- * the `shared` network that apps reach via env vars.
+ * the `shared-db` network that apps reach via env vars.
  */
 
 export interface ScaffoldContext {
@@ -35,7 +35,7 @@ export const templates: TemplateOption[] = [
   { kind: "python-api", label: "Python API", description: "FastAPI / Flask / Django — served by uvicorn/gunicorn.", languageHint: "Python" },
   { kind: "go-api", label: "Go API", description: "net/http / chi / gin — compiled static binary.", languageHint: "Go" },
   { kind: "static-frontend", label: "Static frontend", description: "Vite / CRA / SvelteKit static — served by nginx.", languageHint: "nginx" },
-  { kind: "fullstack", label: "Full-stack (frontend + backend)", description: "Separate containers for your API and web UI, behind one domain.", languageHint: "mixed" },
+  { kind: "fullstack", label: "Full-stack (frontend + backend)", description: "Your API, served under /api on your domain. The web UI goes in a second container you can add later.", languageHint: "mixed" },
 ];
 
 // ---------------------------------------------------------------------------
@@ -96,7 +96,7 @@ networks:
     external: true
 `;
   const extraNote = ctx.extraContainers.trim()
-    ? `\n# Extra containers declared in .deploy/config: ${ctx.extraContainers}\n# Add them as additional services below, on the 'shared' network.\n`
+    ? `\n# Extra containers declared in .deploy/config: ${ctx.extraContainers}\n# Add them as additional services below, on the 'shared-db' network.\n`
     : "";
 
   switch (kind) {
@@ -110,11 +110,15 @@ networks:
       return header + baseService(ctx, "app", 80) + "\n" + extraNote + footer;
 
     case "fullstack": {
-      // Two services: the API on <domain>/api and the web UI on <domain>/
+      // `./deploy` builds and pushes one image, from the root Dockerfile, and
+      // health-checks the `app` service (container <appName>-app). So the API
+      // is `app`, served under /api. The web UI needs its own image that the
+      // CLI doesn't build yet, so it ships commented out: an uncommented
+      // service whose image was never pushed would make `compose up` fail.
       const apiDomain = ctx.domain ?? "example.com";
-      const api = `  api:
-    image: ${image(ctx, "-api")}
-    container_name: ${ctx.appName}-api
+      const api = `  app:
+    image: ${image(ctx)}
+    container_name: ${ctx.appName}-app
     restart: unless-stopped
     env_file:
       - .env
@@ -123,25 +127,28 @@ networks:
       - shared-db
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.${ctx.appName}-api.rule=Host(\`${apiDomain}\`) && PathPrefix(\`/api\`)"
-      - "traefik.http.routers.${ctx.appName}-api.entrypoints=websecure"
-      - "traefik.http.routers.${ctx.appName}-api.tls=true"
-      - "traefik.http.routers.${ctx.appName}-api.tls.certresolver=letsencrypt"
-      - "traefik.http.services.${ctx.appName}-api.loadbalancer.server.port=${ctx.appPort}"
+      - "traefik.http.routers.${ctx.appName}.rule=Host(\`${apiDomain}\`) && PathPrefix(\`/api\`)"
+      - "traefik.http.routers.${ctx.appName}.entrypoints=websecure"
+      - "traefik.http.routers.${ctx.appName}.tls=true"
+      - "traefik.http.routers.${ctx.appName}.tls.certresolver=letsencrypt"
+      - "traefik.http.services.${ctx.appName}.loadbalancer.server.port=${ctx.appPort}"
 `;
-      const web = `  web:
-    image: ${image(ctx, "-web")}
-    container_name: ${ctx.appName}-web
-    restart: unless-stopped
-    networks:
-      - proxy
-    labels:
-      - "traefik.enable=true"
-      - "traefik.http.routers.${ctx.appName}-web.rule=Host(\`${apiDomain}\`)"
-      - "traefik.http.routers.${ctx.appName}-web.entrypoints=websecure"
-      - "traefik.http.routers.${ctx.appName}-web.tls=true"
-      - "traefik.http.routers.${ctx.appName}-web.tls.certresolver=letsencrypt"
-      - "traefik.http.services.${ctx.appName}-web.loadbalancer.server.port=80"
+      const web = `  # Web UI — build web/Dockerfile and push it as ${image(ctx, "-web")}
+  # (docker build -t ${image(ctx, "-web")} web && docker push ...),
+  # then uncomment this service.
+  # web:
+  #   image: ${image(ctx, "-web")}
+  #   container_name: ${ctx.appName}-web
+  #   restart: unless-stopped
+  #   networks:
+  #     - proxy
+  #   labels:
+  #     - "traefik.enable=true"
+  #     - "traefik.http.routers.${ctx.appName}-web.rule=Host(\`${apiDomain}\`)"
+  #     - "traefik.http.routers.${ctx.appName}-web.entrypoints=websecure"
+  #     - "traefik.http.routers.${ctx.appName}-web.tls=true"
+  #     - "traefik.http.routers.${ctx.appName}-web.tls.certresolver=letsencrypt"
+  #     - "traefik.http.services.${ctx.appName}-web.loadbalancer.server.port=80"
 `;
       return header + api + "\n" + web + extraNote + footer;
     }
