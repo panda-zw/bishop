@@ -14,6 +14,14 @@ import type { ContainerStat, DeployRow, Environment, Project, ServerSnapshot } f
 /// single dropped connection or a container mid-restart stays quiet.
 const ALERT_AFTER = 2;
 const ALERTS_KEY = "bishop-alert-when-down";
+const EVER_UP_KEY = "bishop-apps-seen-running";
+
+function loadEverUp(): string[] {
+  try {
+    const v = JSON.parse(localStorage.getItem(EVER_UP_KEY) ?? "[]");
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+  } catch { return []; }
+}
 
 /// Something worth interrupting for, identified by `key` so it alerts once.
 interface Alertable { key: string; title: string; body: string; recovered: string }
@@ -158,6 +166,10 @@ function createMonitor() {
   /// Problems the user has been told about and not yet told are fixed.
   const alerted = new Map<string, Alertable>();
   let alertsOn = true;
+  /// Apps Bishop has seen running at least once (kept between launches).
+  /// An app that never came up, such as one that was never deployed or was
+  /// stopped long before Bishop watched it, isn't "down": no alert for it.
+  const everUp = new Set<string>(loadEverUp());
   try { alertsOn = localStorage.getItem(ALERTS_KEY) !== "0"; } catch {}
   const alertsState = $state({ on: alertsOn });
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -245,13 +257,28 @@ function createMonitor() {
         out.push({ key: `disk:${srv.key}`, title: `${srv.host} disk is ${fmtPct(d)} full`, body: "Deploys and databases fail when the disk fills up. Free some space soon.", recovered: `${srv.host} has disk space again (${fmtPct(d)})` });
       }
     }
+    rememberRunningApps();
     for (const a of self.apps) {
       if (a.tone !== "err" || badServers.has(a.server)) continue;
       if (tasks.isDeploying(a.project.path, a.env.name)) continue;
+      const key = `${a.project.path}\n${a.env.name}`;
+      if (!everUp.has(key) && a.lastDeploy?.status !== "success") continue;
       const name = `${a.project.name} / ${a.env.name}`;
       out.push({ key: `app:${a.project.path}\n${a.env.name}`, title: `${name} is down`, body: `${a.status}. Open Bishop's Monitoring page for details.`, recovered: `${name} is back up` });
     }
     return out;
+  }
+
+  function rememberRunningApps() {
+    let changed = false;
+    for (const a of self.apps) {
+      if (a.tone !== "ok" && a.tone !== "warn") continue;
+      const key = `${a.project.path}\n${a.env.name}`;
+      if (!everUp.has(key)) { everUp.add(key); changed = true; }
+    }
+    if (changed) {
+      try { localStorage.setItem(EVER_UP_KEY, JSON.stringify([...everUp])); } catch {}
+    }
   }
 
   /// Is the subject of an alert confirmed fixed, gone from Bishop, or not
