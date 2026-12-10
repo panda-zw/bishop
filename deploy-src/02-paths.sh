@@ -22,6 +22,20 @@ DATA_DIRS=""
 AUTO_SECRETS=""
 DOMAIN_TEMPLATES=""
 
-if [ -f "$CONFIG_FILE" ]; then
+# Quote a value for writing into .deploy/config (sourced as bash): single
+# quotes keep `${DOMAIN}`, `$` and backticks literal.
+sh_quote() {
+  local s=${1//\'/\'\\\'\'}
+  printf "'%s'" "$s"
+}
+
+load_config() {
+  [ -f "$CONFIG_FILE" ] || return 0
+  # Older configs wrote DOMAIN_TEMPLATES in double quotes, so `${DOMAIN}`
+  # expands while sourcing (and aborts under `set -u`). Define it as its own
+  # literal placeholder for the duration of the source.
+  local DOMAIN='${DOMAIN}'
   set -a; source "$CONFIG_FILE"; set +a
-fi
+}
+
+load_config

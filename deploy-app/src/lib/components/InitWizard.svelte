@@ -22,6 +22,7 @@
   let domain = $state("");
   let appPort = $state<number>(3000);
   let healthString = $state("ok");
+  let healthPath = $state("/health");
   let extraContainers = $state("");
   let dataDirs = $state("");
   let autoSecrets = $state("JWT_SECRET");
@@ -89,6 +90,7 @@
         domain: domain.trim() || null,
         app_port: appPort,
         health_string: healthString,
+        health_path: healthPath,
         extra_containers: extraContainers,
         data_dirs: dataDirs,
         auto_secrets: autoSecrets,
@@ -268,6 +270,9 @@
           <div class="grid grid-cols-2 gap-4 mt-3 pt-3 border-t border-border">
             <Field label="App port" hint="The port your app listens on inside its container. Most web apps use 3000 or 8000.">
               <Input type="number" bind:value={appPort} />
+            </Field>
+            <Field label="Health check path" hint="The page Bishop opens to check the app is up. Most apps use /health.">
+              <Input class="font-mono" placeholder="/health" bind:value={healthPath} />
             </Field>
             <Field label="Health check text" hint="A word the app returns when it's healthy. Deploy waits for this before declaring success.">
               <Input bind:value={healthString} />

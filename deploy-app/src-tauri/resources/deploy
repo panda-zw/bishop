@@ -62,9 +62,23 @@ DATA_DIRS=""
 AUTO_SECRETS=""
 DOMAIN_TEMPLATES=""
 
-if [ -f "$CONFIG_FILE" ]; then
+# Quote a value for writing into .deploy/config (sourced as bash): single
+# quotes keep `${DOMAIN}`, `$` and backticks literal.
+sh_quote() {
+  local s=${1//\'/\'\\\'\'}
+  printf "'%s'" "$s"
+}
+
+load_config() {
+  [ -f "$CONFIG_FILE" ] || return 0
+  # Older configs wrote DOMAIN_TEMPLATES in double quotes, so `${DOMAIN}`
+  # expands while sourcing (and aborts under `set -u`). Define it as its own
+  # literal placeholder for the duration of the source.
+  local DOMAIN='${DOMAIN}'
   set -a; source "$CONFIG_FILE"; set +a
-fi
+}
+
+load_config
 # ---------------------------------------------------------------------------
 # Input cache — remembers values between runs
 # ---------------------------------------------------------------------------
@@ -383,26 +397,26 @@ cmd_setup_project() {
 APP_PORT=${port}
 
 # Health check endpoint (relative to app root)
-HEALTH_PATH="${health}"
+HEALTH_PATH=$(sh_quote "$health")
 
 # Health check match string (grep pattern to verify healthy response)
-HEALTH_MATCH="${match}"
+HEALTH_MATCH=$(sh_quote "$match")
 
 # Extra containers to check (space-separated, besides \${APP_NAME}-app)
-EXTRA_CONTAINERS="${extra}"
+EXTRA_CONTAINERS=$(sh_quote "$extra")
 
 # Data directories to create (relative to /mnt/data/apps/\${APP_NAME}/)
-DATA_DIRS="${data}"
+DATA_DIRS=$(sh_quote "$data")
 
 # Secret keys to auto-generate in .env (space-separated)
-AUTO_SECRETS="${secrets}"
+AUTO_SECRETS=$(sh_quote "$secrets")
 
 # Domain-dependent values (KEY=template pairs, \${DOMAIN} is replaced)
-DOMAIN_TEMPLATES="${templates}"
+DOMAIN_TEMPLATES=$(sh_quote "$templates")
 EOF
 
   # Reload config
-  set -a; source "$CONFIG_FILE"; set +a
+  load_config
 
   # --- Docker setup ---
   echo ""

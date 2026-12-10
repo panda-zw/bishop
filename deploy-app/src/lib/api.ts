@@ -138,6 +138,7 @@ export interface InitProjectInput {
   domain?: string | null;
   app_port?: number | null;
   health_string?: string | null;
+  health_path?: string | null;
   extra_containers?: string | null;
   data_dirs?: string | null;
   auto_secrets?: string | null;
