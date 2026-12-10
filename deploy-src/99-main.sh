@@ -2322,7 +2322,7 @@ SET_ENV
 
       echo ""
       if confirm "Restart app to apply?"; then
-        remote "cd ${APP_DIR} && docker compose -f docker-compose.prod.yml restart app" 2>&1
+        remote "cd ${APP_DIR} && APP_VERSION=${ENV_NAME} docker compose -f docker-compose.prod.yml up -d --no-deps --force-recreate app" 2>&1
         info "App restarted"
       else
         warn "Remember to restart: ./deploy restart ${ENV_NAME}"
@@ -2333,14 +2333,14 @@ SET_ENV
       ssh -t "${SSH_USER}@${SSH_HOST}" "nano ${APP_DIR}/.env || vi ${APP_DIR}/.env"
       echo ""
       if confirm "Restart app to apply changes?"; then
-        remote "cd ${APP_DIR} && docker compose -f docker-compose.prod.yml restart app" 2>&1
+        remote "cd ${APP_DIR} && APP_VERSION=${ENV_NAME} docker compose -f docker-compose.prod.yml up -d --no-deps --force-recreate app" 2>&1
         info "App restarted"
       fi
       ;;
 
     restart)
       info "Restarting ${APP_NAME}..."
-      remote "cd ${APP_DIR} && docker compose -f docker-compose.prod.yml restart app" 2>&1
+      remote "cd ${APP_DIR} && APP_VERSION=${ENV_NAME} docker compose -f docker-compose.prod.yml up -d --no-deps --force-recreate app" 2>&1
       info "Done"
       ;;
   esac
@@ -2353,7 +2353,7 @@ SET_ENV
 cmd_restart() {
   remote_check
   info "Restarting ${APP_NAME}..."
-  remote "cd ${APP_DIR} && docker compose -f docker-compose.prod.yml restart app" 2>&1
+  remote "cd ${APP_DIR} && APP_VERSION=${ENV_NAME} docker compose -f docker-compose.prod.yml up -d --no-deps --force-recreate app" 2>&1
   info "Done"
 }
 
