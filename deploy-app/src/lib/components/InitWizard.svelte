@@ -335,7 +335,7 @@
 
         <details class="text-sm">
           <summary class="cursor-pointer text-xs font-medium text-muted hover:text-foreground select-none rounded-sm px-1 py-0.5 -mx-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50">
-            Advanced config <span class="text-muted/70 font-normal">— only change these if you know you need to</span>
+            Advanced config <span class="text-muted font-normal">— only change these if you know you need to</span>
           </summary>
           <div class="grid grid-cols-2 gap-4 mt-3 pt-3 border-t border-border">
             <Field label="App port" hint="The port your app listens on inside its container. Most web apps use 3000 or 8000.">
