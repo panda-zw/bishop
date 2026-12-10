@@ -187,7 +187,7 @@
           hint: "⌘D", group: "actions", run: () => dashActions.deploy(),
         },
         { id: "restart", label: `Restart app on ${app.activeEnv.name}`, hint: "⌘R", group: "actions", run: () => dashActions.restart() },
-        { id: "env",     label: `Environment variables — ${app.activeEnv.name}`, hint: "⌘E", group: "actions", run: () => dashActions.openEnv() },
+        { id: "env",     label: `App settings — ${app.activeEnv.name}`, hint: "⌘E", group: "actions", run: () => dashActions.openEnv() },
         { id: "history", label: `Deploy history — ${app.activeEnv.name}`, group: "actions", run: () => dashActions.openHistory() },
         { id: "check",   label: `Health check — ${app.activeEnv.name}`, group: "actions", run: () => dashActions.runCheck() },
         { id: "term",    label: `Terminal — ${app.activeEnv.name}`, hint: "⌘T", group: "actions", run: () => dashActions.openTerminal() },

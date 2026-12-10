@@ -1,7 +1,9 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { api } from "../api";
   import type { EnvLine } from "../types";
-  import Modal from "./Modal.svelte";
+  import Button from "./ui/Button.svelte";
+  import { dashActions } from "../stores.svelte";
   import { confirmDialog } from "../confirm.svelte";
   import { promptDialog } from "../prompt.svelte";
   import { toast } from "../toast.svelte";
@@ -10,9 +12,8 @@
   interface Props {
     projectPath: string;
     env: string;
-    onClose: () => void;
   }
-  let { projectPath, env, onClose }: Props = $props();
+  let { projectPath, env }: Props = $props();
 
   let entries = $state<EnvLine[]>([]);
   let revealed = $state<Set<string>>(new Set());
@@ -24,7 +25,8 @@
   let busy = $state(false);
   let error = $state<string | null>(null);
   let loading = $state(true);
-  let dirty = $state(false);
+  /// Saved changes that aren't live yet; remembered per environment.
+  const dirty = $derived(dashActions.needsRestart(projectPath, env));
   let opAvailable = $state(false);
 
   async function checkOp() {
@@ -96,7 +98,7 @@
     busy = true;
     try {
       await api.setEnvVar(projectPath, env, key, editValue);
-      dirty = true;
+      dashActions.markNeedsRestart(projectPath, env, true);
       editing = null;
       await load();
     } catch (e) {
@@ -117,7 +119,7 @@
     busy = true;
     try {
       await api.deleteEnvVar(projectPath, env, key);
-      dirty = true;
+      dashActions.markNeedsRestart(projectPath, env, true);
       await load();
     } catch (e) {
       toast.error("Couldn't delete", errText(e));
@@ -141,7 +143,7 @@
     busy = true;
     try {
       await api.setEnvVar(projectPath, env, key, newValue);
-      dirty = true;
+      dashActions.markNeedsRestart(projectPath, env, true);
       newKey = "";
       newValue = "";
       adding = false;
@@ -153,33 +155,40 @@
     }
   }
 
-  async function close() {
-    if (dirty) {
-      const ok = await confirmDialog.ask({
-        title: "Restart the app to apply your changes?",
-        message: "Setting changes only take effect after the app restarts. Visitors may see a brief interruption.",
-        confirmLabel: "Restart now",
-        cancelLabel: "Not now",
-      });
-      if (ok) {
-        busy = true;
-        try {
-          await api.restartService(projectPath, env, "app");
-          toast.success(`Restarted app on ${env}`);
-        } catch (e) {
-          toast.error("Restart failed", errText(e));
-        } finally {
-          busy = false;
-        }
-      }
+  /// Saved changes only apply once the app restarts; the banner offers it.
+  async function restartNow() {
+    busy = true;
+    try {
+      await api.restartService(projectPath, env, "app");
+      dashActions.markNeedsRestart(projectPath, env, false);
+      toast.success(`Restarted app on ${env}`, "Your setting changes are now live.");
+    } catch (e) {
+      toast.error("Restart failed", errText(e));
+    } finally {
+      busy = false;
     }
-    onClose();
   }
 
-  $effect(() => { load(); checkOp(); });
+  // Tell the tab bar about unsaved edits so leaving the tab asks first.
+  $effect(() => { dashActions.settingsDirty = dirtyEdit; });
+  $effect(() => () => { dashActions.settingsDirty = false; });
+
+  $effect(() => { void projectPath; void env; untrack(() => { load(); checkOp(); }); });
 </script>
 
-<Modal title="App settings (.env) — {env}" wide onClose={close} dirty={dirtyEdit}>
+<div class="flex-1 min-h-0 overflow-auto border border-border rounded-lg bg-card">
+  {#if dirty}
+    <div class="sticky top-0 z-10 flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2.5 border-b border-warn/30 bg-warn/10 text-xs" role="status">
+      <span class="flex-1 min-w-[200px]">
+        <span class="font-medium">Saved.</span>
+        <span class="text-muted">Restart the app to apply these changes. Visitors may see a brief interruption.</span>
+      </span>
+      <Button size="sm" onclick={restartNow} disabled={busy}>{busy ? "Restarting…" : "Restart now"}</Button>
+    </div>
+  {/if}
+  <p class="px-4 pt-3 text-xs text-muted">
+    These are the values in the app's <span class="font-mono">.env</span> file on the server, such as database addresses and API keys.
+  </p>
   <div class="p-4">
     {#if loading}
       <div class="text-sm text-muted">Loading…</div>
@@ -284,4 +293,4 @@
       </div>
     {/if}
   </div>
-</Modal>
+</div>

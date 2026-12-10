@@ -1,7 +1,7 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { api } from "../api";
   import type { DeployRow } from "../types";
-  import Modal from "./Modal.svelte";
   import Skeleton from "./ui/Skeleton.svelte";
   import Button from "./ui/Button.svelte";
   import { dashActions } from "../stores.svelte";
@@ -10,9 +10,10 @@
   interface Props {
     projectPath: string;
     env: string;
-    onClose: () => void;
+    /// Changes when the newest deploy starts or finishes, so the list reloads.
+    revision?: string;
   }
-  let { projectPath, env, onClose }: Props = $props();
+  let { projectPath, env, revision = "" }: Props = $props();
 
   let rows = $state<DeployRow[]>([]);
   let loading = $state(true);
@@ -22,10 +23,12 @@
   let logLoading = $state(false);
 
   async function load() {
-    loading = true;
+    loading = rows.length === 0;
     try {
       rows = await api.listDeploys(projectPath, env);
       error = null;
+      // Open the newest run's log so the tab never starts blank.
+      if (selectedId === null && rows.length > 0) void viewLog(rows[0].id);
     } catch (e) {
       error = explainError(e).message;
     } finally {
@@ -80,12 +83,16 @@
   const ansiRe = /\x1b\[[0-9;]*m/g;
   function clean(s: string | null) { return (s ?? "").replace(ansiRe, ""); }
 
-  $effect(() => { load(); });
+  // Only the props should re-run this; load() reads and writes `rows`, so it
+  // runs untracked or it would retrigger itself forever.
+  $effect(() => {
+    void projectPath; void env; void revision;
+    untrack(load);
+  });
 </script>
 
-<Modal title="Deploy history — {env}" wide {onClose}>
-  <div class="flex h-[65vh]">
-    <div class="w-1/2 overflow-auto border-r border-border">
+<div class="flex-1 min-h-0 flex border border-border rounded-lg bg-card overflow-hidden">
+    <div class="w-2/5 min-w-[240px] overflow-auto border-r border-border">
       {#if loading}
         <div class="divide-y divide-border" aria-busy="true" aria-label="Loading deploy history">
           {#each Array(4) as _, i (i)}
@@ -118,7 +125,7 @@
               Once you deploy this environment, every run will appear here with its logs.
             </p>
           </div>
-          <Button size="sm" onclick={() => { onClose(); dashActions.deploy(); }}>
+          <Button size="sm" onclick={() => dashActions.deploy()}>
             Deploy {env}
           </Button>
         </div>
@@ -147,7 +154,7 @@
         {/each}
       {/if}
     </div>
-    <div class="w-1/2 overflow-auto">
+    <div class="flex-1 min-w-0 overflow-auto">
       {#if selectedId === null}
         <div class="p-5 text-xs text-muted">Select a deploy to view its log.</div>
       {:else if logLoading}
@@ -156,5 +163,4 @@
         <pre class="font-mono text-[11px] leading-[18px] px-4 py-3 whitespace-pre-wrap break-words">{clean(selectedLog)}</pre>
       {/if}
     </div>
-  </div>
-</Modal>
+</div>

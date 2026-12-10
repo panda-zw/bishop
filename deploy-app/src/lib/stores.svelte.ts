@@ -14,7 +14,7 @@
 
 import type { Project, Environment } from "./types";
 import { api } from "./api";
-import { confirmDialog } from "./confirm.svelte";
+import { confirmDialog, confirmDiscard } from "./confirm.svelte";
 import { toast } from "./toast.svelte";
 import { tasks } from "./tasks.svelte";
 import { errText, rawError } from "./errors";
@@ -212,10 +212,16 @@ export const app = createAppState();
 export type AppStore = ReturnType<typeof createAppState>;
 
 /// UI flags for modals + imperative actions the command palette can trigger.
+export type EnvTab = "overview" | "history" | "settings";
+
 function createDashActions() {
   const state = $state({
-    showEnv: false,
-    showHistory: false,
+    /// Which tab of the environment page is showing.
+    tab: "overview" as EnvTab,
+    /// The App settings tab holds an unsaved edit — switching away asks first.
+    settingsDirty: false,
+    /// "<project>\n<env>" keys whose saved app settings aren't live until a restart.
+    needsRestart: {} as Record<string, number>,
     showSettings: false,
     showInit: false,
     showOnboarding: false,
@@ -233,11 +239,31 @@ function createDashActions() {
   });
 
   const self = {
-    get showEnv() { return state.showEnv; },
-    set showEnv(v: boolean) { state.showEnv = v; },
+    get tab() { return state.tab; },
+    get settingsDirty() { return state.settingsDirty; },
 
-    get showHistory() { return state.showHistory; },
-    set showHistory(v: boolean) { state.showHistory = v; },
+    needsRestart(projectPath: string, env: string) {
+      return `${projectPath}\n${env}` in state.needsRestart;
+    },
+    /// When the settings were last saved, or null if nothing is waiting.
+    needsRestartSince(projectPath: string, env: string): number | null {
+      return state.needsRestart[`${projectPath}\n${env}`] ?? null;
+    },
+    markNeedsRestart(projectPath: string, env: string, on: boolean) {
+      const k = `${projectPath}\n${env}`;
+      const { [k]: _, ...rest } = state.needsRestart;
+      state.needsRestart = on ? { ...rest, [k]: Date.now() } : rest;
+    },
+    set settingsDirty(v: boolean) { state.settingsDirty = v; },
+
+    /// Switch the environment page's tab. Leaving App settings with an
+    /// unsaved edit asks before throwing it away.
+    async setTab(next: EnvTab) {
+      if (next === state.tab) return;
+      if (state.tab === "settings" && state.settingsDirty && !(await confirmDiscard())) return;
+      state.settingsDirty = false;
+      state.tab = next;
+    },
 
     get showSettings() { return state.showSettings; },
     set showSettings(v: boolean) { state.showSettings = v; },
@@ -360,8 +386,8 @@ function createDashActions() {
       catch (e) { toast.error("Couldn't start the deploy", errText(e)); }
     },
 
-    openEnv() { if (app.activeProject && app.activeEnv) state.showEnv = true; },
-    openHistory() { if (app.activeProject && app.activeEnv) state.showHistory = true; },
+    openEnv() { if (app.activeProject && app.activeEnv) void self.setTab("settings"); },
+    openHistory() { if (app.activeProject && app.activeEnv) void self.setTab("history"); },
 
     openTerminal() {
       // Dynamic import to avoid the circular stores ↔ terminals dependency.
@@ -429,6 +455,7 @@ function createDashActions() {
       state.restarting = true;
       try {
         await api.restartService(proj.path, env.name, "app");
+        self.markNeedsRestart(proj.path, env.name, false);
         toast.success(`Restarted app on ${env.name}`);
       } catch (e) {
         toast.error("Restart failed", errText(e));
