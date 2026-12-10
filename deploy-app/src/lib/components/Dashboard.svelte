@@ -5,6 +5,7 @@
   import type { Container, DeployRow } from "../types";
   import type { EnvTab } from "../stores.svelte";
   import ContainerList from "./ContainerList.svelte";
+  import SetupChecklist from "./SetupChecklist.svelte";
   import LogViewer from "./LogViewer.svelte";
   import AppSettingsView from "./AppSettingsView.svelte";
   import HistoryView from "./HistoryView.svelte";
@@ -482,6 +483,14 @@
         <Button size="sm" variant="outline" onclick={retryNow}>Try again</Button>
       </div>
     {/if}
+
+    <SetupChecklist
+      projectPath={app.activeProject.path}
+      env={app.activeEnv}
+      {containers}
+      {lastDeploy}
+      loading={(loading && containers.length === 0) || !!error}
+    />
 
     <section>
       <div class="flex items-baseline justify-between mb-2.5">

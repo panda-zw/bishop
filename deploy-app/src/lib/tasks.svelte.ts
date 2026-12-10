@@ -18,6 +18,7 @@ import {
 import { toast } from "./toast.svelte";
 import { confirmDialog } from "./confirm.svelte";
 import { pushCapped } from "./lines";
+import { setupProgress } from "./setupProgress.svelte";
 import type { BishopError } from "./types";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 
@@ -132,6 +133,7 @@ function createTasks() {
     if (!t || t.status !== "running") return;
     updateStatus(id, result.ok ? "success" : "failed", result.code);
     detach(id);
+    if (result.ok && t.kind === "step") setupProgress.recordStep(t.commandLine, t.projectPath, t.env);
   }
 
   function detach(id: string) {
