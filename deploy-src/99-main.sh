@@ -547,6 +547,40 @@ EOF
 }
 
 
+usage() {
+  cat <<'USAGE'
+Usage:
+  ./deploy                          Interactive menu
+  ./deploy <environment>            Deploy to an environment
+  ./deploy <command> <environment>  Run a specific command
+
+Commands:
+  deploy <env>                      Build, push and deploy (same as ./deploy <env>)
+  init                              Full interactive setup (server + app + remote)
+  setup-project                     Configure .deploy/config (port, health check, ...)
+  setup-server <env>                Install shared infrastructure on the server
+  setup-app <env>                   Set up the app on the server (database, .env)
+  setup-github [env]                Log in to GitHub Container Registry
+  check <env>                       Check that the app and server are healthy
+  logs <env>                        Tail app logs
+  status <env>                      Show running containers
+  restart <env>                     Restart the app
+  ssh <env>                         Open an SSH session in the app folder
+  env <env> [list|get|set|edit|restart] [KEY]
+                                    View or change the app's .env on the server
+  help                              Show this help
+
+Environment names use lowercase letters, digits and hyphens (production,
+staging-2). Each one is described by .deploy/remotes/<env>:
+  user@host:app-name.domain
+
+Without a terminal (CI, Bishop), questions can be answered with
+environment variables:
+  DEPLOY_ENV_<KEY>=value            Answer the prompt or .env value for KEY
+                                    (e.g. DEPLOY_ENV_GHCR_TOKEN, DEPLOY_ENV_API_KEY)
+  ACME_EMAIL=you@example.org        Let's Encrypt email for setup-server
+USAGE
+}
 
 # ---------------------------------------------------------------------------
 # Parse arguments — interactive menu or direct commands
@@ -555,8 +589,12 @@ EOF
 COMMAND="${1:-}"
 ENV_NAME="${2:-}"
 
-# Commands that need an environment
-ENV_COMMANDS="deploy setup-server setup-app logs status ssh"
+case "$COMMAND" in
+  help|--help|-h)
+    usage
+    exit 0
+    ;;
+esac
 
 # No arguments — full interactive USSD-style menu
 if [ -z "$COMMAND" ]; then
@@ -651,13 +689,17 @@ else
   fi
   case "$COMMAND" in
     init|setup-github|setup-project) ;;
-    setup-server|setup-app|check|logs|status|ssh|env|restart)
+    deploy|setup-server|setup-app|check|logs|status|ssh|env|restart)
       if [ -z "$ENV_NAME" ]; then
         error "Missing environment. Usage: ./deploy ${COMMAND} <environment>"
       fi
       parse_remote
       ;;
     *)
+      # ./deploy <env> is short for ./deploy deploy <env>
+      if [ -n "$ENV_NAME" ]; then
+        error "Unknown command: ${COMMAND}. Run ./deploy --help for the list of commands."
+      fi
       ENV_NAME="$COMMAND"
       COMMAND="deploy"
       parse_remote
