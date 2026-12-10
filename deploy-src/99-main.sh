@@ -924,26 +924,61 @@ cmd_setup_server_with_acme() {
   remote_check
 
   info "Copying shared infrastructure files..."
-  scp -q -r "${DEPLOY_DIR}/shared" "${SSH_USER}@${SSH_HOST}:/tmp/shared-setup"
+  # A fresh private folder per run: a fixed /tmp/shared-setup left behind by
+  # a failed run made scp nest the new copy inside the stale one.
+  local setup_tmp
+  setup_tmp=$(remote "mktemp -d /tmp/shared-setup.XXXXXX") \
+    || error "Couldn't create a temporary folder on the server."
+  case "${setup_tmp#/tmp/shared-setup.}" in
+    "$setup_tmp"|""|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789]*)
+      error "Unexpected temporary folder on the server: ${setup_tmp}" ;;
+  esac
+  scp -q -r "${DEPLOY_DIR}/shared" "${SSH_USER}@${SSH_HOST}:${setup_tmp}/shared"
 
-  remote ACME_EMAIL="$acme_email" bash <<'REMOTE_SCRIPT'
+  remote ACME_EMAIL="$acme_email" SETUP_TMP="$setup_tmp" bash <<'REMOTE_SCRIPT'
 set -euo pipefail
+trap 'rm -rf "$SETUP_TMP"' EXIT
+SETUP_DIR="${SETUP_TMP}/shared"
+
+# Nothing here may stop to ask: setup-server runs over plain ssh, often from
+# Bishop with no terminal at all.
+export DEBIAN_FRONTEND=noninteractive
+export NEEDRESTART_MODE=a
 
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
+RED='\033[0;31m'
 NC='\033[0m'
 info()  { echo -e "${GREEN}[INFO]${NC} $1"; }
 warn()  { echo -e "${YELLOW}[WARN]${NC} $1"; }
+fail()  { echo -e "${RED}[ERROR]${NC} $1"; exit 1; }
+
+apt_updated=""
+apt_install() {
+  if [ -z "$apt_updated" ]; then
+    apt-get update -qq
+    apt_updated=1
+  fi
+  apt-get install -y -qq "$@"
+}
 
 if ! command -v docker &> /dev/null; then
   info "Installing Docker..."
-  apt-get update -qq
+  command -v curl &> /dev/null || apt_install curl ca-certificates
   curl -fsSL https://get.docker.com | sh
   systemctl enable docker
   systemctl start docker
-  apt-get install -y -qq docker-compose-plugin
 else
   info "Docker already installed"
+fi
+
+# The get.docker.com script includes the compose plugin; distro Docker
+# packages often don't.
+if ! docker compose version &> /dev/null; then
+  info "Installing the docker compose plugin..."
+  apt_install docker-compose-plugin || apt_install docker-compose-v2 || true
+  docker compose version &> /dev/null \
+    || fail "docker compose isn't available on the server. Install the Docker Compose plugin (https://docs.docker.com/compose/install/linux/) and run setup-server again."
 fi
 
 info "Creating directory structure..."
@@ -957,12 +992,11 @@ info "Creating Docker networks..."
 docker network create proxy 2>/dev/null && info "Created 'proxy' network" || info "'proxy' network already exists"
 docker network create shared-db 2>/dev/null && info "Created 'shared-db' network" || info "'shared-db' network already exists"
 
-cp /tmp/shared-setup/docker-compose.yml /opt/shared/
-cp /tmp/shared-setup/init-databases.sh /opt/shared/
+cp "$SETUP_DIR/docker-compose.yml" /opt/shared/
+cp "$SETUP_DIR/init-databases.sh" /opt/shared/
 chmod +x /opt/shared/init-databases.sh
 mkdir -p /opt/shared/traefik
-cp /tmp/shared-setup/traefik/traefik.yml /opt/shared/traefik/
-rm -rf /tmp/shared-setup
+cp "$SETUP_DIR/traefik/traefik.yml" /opt/shared/traefik/
 
 touch /opt/shared/traefik/acme.json
 chmod 600 /opt/shared/traefik/acme.json
@@ -981,6 +1015,7 @@ if [ -f /opt/shared/.env ]; then
   fi
 else
   info "Generating shared .env with random passwords..."
+  command -v openssl &> /dev/null || apt_install openssl
   PG_PASS=$(openssl rand -base64 32 | tr -d '/+=' | head -c 32)
   RD_PASS=$(openssl rand -base64 32 | tr -d '/+=' | head -c 32)
 
@@ -997,33 +1032,72 @@ EOF
   # deploy history.
   echo ""
   info "Generated the Postgres admin and Redis passwords."
-  echo "  They're stored on the server in /opt/shared/.env (readable by root only)."
+  echo "  They're stored on the server in /opt/shared/.env (chmod 600)."
   echo ""
 fi
 
-if ! swapon --show | grep -q '/swapfile'; then
-  info "Setting up 4GB swap..."
-  fallocate -l 4G /swapfile
-  chmod 600 /swapfile
-  mkswap /swapfile
-  swapon /swapfile
-  grep -q '/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
-else
+# Swap is a nice-to-have: some VPS types (OpenVZ, LXC) don't allow it, and
+# fallocate doesn't work on every filesystem, so fall back to dd and carry
+# on without swap rather than fail the whole setup.
+make_swapfile() {
+  if [ ! -f /swapfile ]; then
+    fallocate -l 4G /swapfile 2>/dev/null \
+      || dd if=/dev/zero of=/swapfile bs=1M count=4096 status=none \
+      || return 1
+  fi
+  chmod 600 /swapfile && mkswap /swapfile >/dev/null && swapon /swapfile
+}
+# /proc/swaps rather than `swapon --show | grep -q`: under pipefail, grep
+# quitting early made the pipeline fail and swap was "missing" again.
+if [ -n "$(tail -n +2 /proc/swaps 2>/dev/null || true)" ]; then
   info "Swap already configured"
+else
+  info "Setting up 4GB swap..."
+  if make_swapfile; then
+    grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+  else
+    rm -f /swapfile
+    warn "Couldn't set up swap on this server; continuing without it"
+  fi
 fi
 
 if command -v ufw &> /dev/null; then
   info "Configuring firewall..."
-  ufw allow 22/tcp
-  ufw allow 80/tcp
-  ufw allow 443/tcp
+  # Allow the port sshd really listens on before enabling ufw, or a server
+  # with SSH on another port locks us out. The port of this very connection
+  # is the surest answer; sshd's own config and listeners add any others.
+  ssh_ports=""
+  add_ssh_port() {
+    case "$1" in
+      ""|*[!0-9]*) ;;
+      *) case " $ssh_ports " in *" $1 "*) ;; *) ssh_ports="${ssh_ports} $1" ;; esac ;;
+    esac
+  }
+  add_ssh_port "$(echo "${SSH_CONNECTION:-}" | awk '{print $4}')"
+  for p in $(sshd -T 2>/dev/null | awk '$1 == "port" {print $2}' || true); do add_ssh_port "$p"; done
+  for p in $(ss -tlnp 2>/dev/null | awk '/"sshd"/ {n = split($4, a, ":"); print a[n]}' || true); do add_ssh_port "$p"; done
+  [ -n "$ssh_ports" ] || ssh_ports=" 22"
+  for p in $ssh_ports; do
+    ufw allow "${p}/tcp" >/dev/null
+    info "Firewall: allowed SSH on port ${p}"
+  done
+  ufw allow 80/tcp >/dev/null
+  ufw allow 443/tcp >/dev/null
   ufw --force enable
 fi
 
-if ! dpkg -l 2>/dev/null | grep -q unattended-upgrades; then
+uu_installed_now=""
+if ! dpkg -s unattended-upgrades &> /dev/null; then
+  apt_install unattended-upgrades
+  uu_installed_now=1
+fi
+# Written directly: `dpkg-reconfigure -plow unattended-upgrades` asks a
+# question and hangs without a terminal. An existing config is left alone
+# unless the package was only just installed.
+if [ -n "$uu_installed_now" ] || [ ! -f /etc/apt/apt.conf.d/20auto-upgrades ]; then
   info "Enabling automatic security updates..."
-  apt-get install -y -qq unattended-upgrades
-  dpkg-reconfigure -plow unattended-upgrades
+  printf '%s\n' 'APT::Periodic::Update-Package-Lists "1";' 'APT::Periodic::Unattended-Upgrade "1";' \
+    > /etc/apt/apt.conf.d/20auto-upgrades
 fi
 
 # Let's Encrypt rejects placeholder addresses like admin@example.com, so the
