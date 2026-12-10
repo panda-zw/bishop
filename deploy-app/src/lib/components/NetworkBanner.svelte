@@ -32,7 +32,7 @@
   <div
     role="status"
     aria-live="polite"
-    class="fixed top-0 inset-x-0 z-[70] flex items-center justify-center gap-3 px-4 py-2 bg-err text-destructive-foreground text-xs font-medium shadow-md"
+    class="fixed top-0 inset-x-0 z-[70] flex items-center justify-center gap-3 px-4 py-2 bg-destructive text-destructive-foreground text-xs font-medium shadow-md"
   >
     <span class="inline-block w-1.5 h-1.5 rounded-full bg-current animate-pulse"></span>
     <span>You're offline — checks and deploys won't reach any server</span>

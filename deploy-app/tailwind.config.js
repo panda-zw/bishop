@@ -45,7 +45,7 @@ export default {
         },
         ok:   "hsl(var(--success) / <alpha-value>)",
         warn: "hsl(var(--warning) / <alpha-value>)",
-        err:  "hsl(var(--destructive) / <alpha-value>)",
+        err:  "hsl(var(--err) / <alpha-value>)",
       },
       borderRadius: {
         lg: "var(--radius)",
