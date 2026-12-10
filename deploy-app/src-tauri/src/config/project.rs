@@ -1,7 +1,7 @@
 use crate::config::remote;
 use crate::types::Project;
 use anyhow::{anyhow, Result};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub fn load_project(path: &Path) -> Result<Project> {
     let path = path.canonicalize()?;
@@ -26,6 +26,7 @@ pub fn load_project(path: &Path) -> Result<Project> {
         name,
         git_repo,
         remotes,
+        error: None,
     })
 }
 
@@ -34,7 +35,7 @@ pub fn load_project(path: &Path) -> Result<Project> {
 ///   - ssh     : `git@github.com:owner/repo(.git)?`
 ///   - https   : `https://github.com/owner/repo(.git)?`  (optionally with `user:pass@`)
 ///   - git     : `git://github.com/owner/repo(.git)?`
-fn read_git_repo(path: &PathBuf) -> Option<String> {
+fn read_git_repo(path: &Path) -> Option<String> {
     let content = std::fs::read_to_string(path.join(".git").join("config")).ok()?;
     for line in content.lines() {
         let t = line.trim();

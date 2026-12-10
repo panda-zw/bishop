@@ -10,34 +10,41 @@ use uuid::Uuid;
 fn err(e: anyhow::Error) -> String { format!("{:#}", e) }
 
 #[tauri::command]
-pub fn list_saved_hosts() -> Vec<SavedHost> {
-    store::load().saved_hosts
+pub fn list_saved_hosts() -> Result<Vec<SavedHost>, String> {
+    store::load().map(|s| s.saved_hosts).map_err(err)
 }
 
 #[tauri::command]
 pub fn add_saved_host(mut host: SavedHost) -> Result<SavedHost, String> {
-    let mut settings = store::load();
     if host.id.is_empty() { host.id = Uuid::new_v4().to_string(); }
-    settings.saved_hosts.push(host.clone());
-    store::save(&settings).map_err(err)?;
-    Ok(host)
+    let saved = host.clone();
+    store::update(move |settings| {
+        settings.saved_hosts.push(host);
+        Ok(())
+    })
+    .map_err(err)?;
+    Ok(saved)
 }
 
 #[tauri::command]
 pub fn update_saved_host(host: SavedHost) -> Result<(), String> {
-    let mut settings = store::load();
-    let Some(idx) = settings.saved_hosts.iter().position(|h| h.id == host.id) else {
-        return Err(format!("host '{}' not found", host.id));
-    };
-    settings.saved_hosts[idx] = host;
-    store::save(&settings).map_err(err)
+    store::update(|settings| {
+        let Some(idx) = settings.saved_hosts.iter().position(|h| h.id == host.id) else {
+            return Err(anyhow::anyhow!("host '{}' not found", host.id));
+        };
+        settings.saved_hosts[idx] = host;
+        Ok(())
+    })
+    .map_err(err)
 }
 
 #[tauri::command]
 pub fn remove_saved_host(id: String) -> Result<(), String> {
-    let mut settings = store::load();
-    settings.saved_hosts.retain(|h| h.id != id);
-    store::save(&settings).map_err(err)
+    store::update(|settings| {
+        settings.saved_hosts.retain(|h| h.id != id);
+        Ok(())
+    })
+    .map_err(err)
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -73,7 +80,7 @@ fn parse_ssh_config(content: &str) -> Vec<SshConfigHost> {
         let value = parts.next().unwrap_or("").trim_start_matches(['=', ' ']).trim();
 
         if key.eq_ignore_ascii_case("Host") {
-            out.extend(current.drain(..));
+            out.append(&mut current);
             for alias in value.split_whitespace() {
                 if alias.contains('*') || alias.contains('?') { continue; }
                 current.push(SshConfigHost {
@@ -95,7 +102,7 @@ fn parse_ssh_config(content: &str) -> Vec<SshConfigHost> {
             }
         }
     }
-    out.extend(current.drain(..));
+    out.append(&mut current);
 
     // Collapse duplicates — ssh_config allows the same alias in multiple
     // Host blocks. Keep the first occurrence of each alias.

@@ -176,7 +176,12 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let menu = Menu::new(app)?;
 
     // ---- Projects (grouped submenus) ----
-    let settings = store::load();
+    // An unreadable settings file is reported by list_projects in the window;
+    // the tray just shows nothing for it rather than failing to build.
+    let settings = store::load().unwrap_or_else(|e| {
+        tracing::warn!("tray: {:#}", e);
+        store::Settings::default()
+    });
     let mut has_projects = false;
     for path in &settings.project_paths {
         let Ok(proj) = project::load_project(&PathBuf::from(path)) else { continue };
