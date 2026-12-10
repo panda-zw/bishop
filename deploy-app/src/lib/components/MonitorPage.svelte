@@ -60,7 +60,7 @@
 
 {#snippet bar(share: number | null, text: string)}
   <div class="flex items-center gap-2 min-w-[110px]">
-    <div class="flex-1 h-1.5 rounded-full bg-accent/15 overflow-hidden" aria-hidden="true">
+    <div class="flex-1 h-1.5 rounded-full bg-secondary overflow-hidden" aria-hidden="true">
       {#if share !== null}
         <div class="h-full rounded-full {share >= 85 ? 'bg-warn' : 'bg-accent'}" style="width: {Math.max(2, Math.min(100, share))}%"></div>
       {/if}

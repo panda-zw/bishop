@@ -275,7 +275,7 @@
               <li>
                 <button
                   class="relative w-full flex items-center gap-2 pl-2 pr-2 py-1 text-xs rounded-md transition-colors
-                    {active ? 'bg-accent/10 text-foreground' : 'text-muted hover:text-foreground hover:bg-secondary/60'}
+                    {active ? 'bg-secondary text-foreground' : 'text-muted hover:text-foreground hover:bg-secondary/60'}
                     focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                   onclick={() => app.selectEnv(env)}
                   aria-current={active ? "true" : undefined}

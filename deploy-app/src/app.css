@@ -16,29 +16,31 @@
  * ------------------------------------------------------------------------- */
 
 :root, [data-theme="dark"] {
-  --background: 220 18% 7%;
-  --foreground: 215 20% 94%;
+  /* Neutral black: greys with no blue tint. Each surface is one step
+     lighter than the one below it (background < card < popover). */
+  --background: 0 0% 4%;
+  --foreground: 0 0% 95%;
 
-  --card: 220 15% 12%;
-  --card-foreground: 215 20% 94%;
+  --card: 0 0% 9.5%;
+  --card-foreground: 0 0% 95%;
 
-  --popover: 220 14% 16%;
-  --popover-foreground: 215 20% 94%;
+  --popover: 0 0% 13.5%;
+  --popover-foreground: 0 0% 95%;
 
-  --primary: 215 22% 94%;
-  --primary-foreground: 220 20% 10%;
+  --primary: 0 0% 95%;
+  --primary-foreground: 0 0% 8%;
 
-  --secondary: 220 14% 19%;
-  --secondary-foreground: 215 18% 90%;
+  --secondary: 0 0% 16.5%;
+  --secondary-foreground: 0 0% 90%;
 
-  --muted: 220 14% 19%;
-  --muted-foreground: 218 12% 65%;
+  --muted: 0 0% 16.5%;
+  --muted-foreground: 0 0% 64%;
 
   --accent: 213 94% 68%;
-  --accent-foreground: 220 22% 10%;
+  --accent-foreground: 0 0% 8%;
 
   --destructive: 0 72% 55%;
-  --destructive-foreground: 210 20% 98%;
+  --destructive-foreground: 0 0% 98%;
   /* Red for text, dots and tints: lighter than --destructive so small red
      text stays readable (4.5:1+) on every dark surface. --destructive stays
      for solid fills under white text (Delete buttons, the offline banner). */
@@ -47,8 +49,8 @@
   --success: 150 60% 48%;
   --warning: 38 92% 56%;
 
-  --border: 220 13% 27%;
-  --input: 220 13% 27%;
+  --border: 0 0% 24%;
+  --input: 0 0% 24%;
   --ring: 213 94% 68%;
 
   --radius: 0.5rem;

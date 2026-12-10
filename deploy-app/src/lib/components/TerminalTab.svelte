@@ -88,13 +88,13 @@
   /// darker hues so text stays readable (>= 4.5:1) on white.
   const XTERM_THEMES = {
     dark: {
-      background: "#0b0d10",
+      background: "#0a0a0a",
       foreground: "#e5e7eb",
       cursor: "#e5e7eb",
-      cursorAccent: "#0b0d10",
+      cursorAccent: "#0a0a0a",
       selectionBackground: "#3b82f655",
       selectionForeground: "#e5e7eb",
-      black: "#1c1f26",
+      black: "#262626",
       red: "#f87171",
       green: "#4ade80",
       yellow: "#facc15",

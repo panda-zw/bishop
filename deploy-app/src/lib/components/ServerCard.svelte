@@ -155,7 +155,7 @@
                     {#if rankBy === "mem"}<span class="text-muted"> {fmtPct(share)}</span>{/if}
                   </span>
                 </div>
-                <div class="h-1 mt-0.5 rounded-full bg-accent/15 overflow-hidden" aria-hidden="true">
+                <div class="h-1 mt-0.5 rounded-full bg-secondary overflow-hidden" aria-hidden="true">
                   <div class="h-full rounded-full bg-accent" style="width: {Math.max(1.5, Math.min(100, share ?? 0))}%"></div>
                 </div>
               </button>

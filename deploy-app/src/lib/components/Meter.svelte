@@ -13,7 +13,7 @@
   let { label, pct, tone, value, detail = "" }: Props = $props();
 
   const fill = { ok: "bg-accent", warn: "bg-warn", err: "bg-err", muted: "bg-muted" } as const;
-  const track = { ok: "bg-accent/15", warn: "bg-warn/15", err: "bg-err/15", muted: "bg-secondary" } as const;
+  const track = { ok: "bg-secondary", warn: "bg-warn/15", err: "bg-err/15", muted: "bg-secondary" } as const;
   const word = { ok: "", warn: "High", err: "Critical", muted: "" } as const;
 </script>
 
