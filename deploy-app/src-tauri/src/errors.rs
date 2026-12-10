@@ -119,6 +119,14 @@ macro_rules! entry {
 /// The catalog. Narrower patterns first. Every entry should have a hint —
 /// the whole point is "here's what to do about it".
 static CATALOG: Lazy<Vec<CatalogEntry>> = Lazy::new(|| vec![
+    // First: when deploy prints this, it's the reason the run failed, even if
+    // the app's log tail printed after it mentions other errors.
+    entry! {
+        code: "APP_UNHEALTHY",
+        pattern: r"Health check failed: \S+ \(\w[\w ]*\) did not answer",
+        message: "The new version started, but it isn't answering its health check.",
+        hint: "Read the app's log lines in the output above — they usually say why it crashed or isn't ready. If the app is fine, the health check settings may be wrong: by default Bishop expects the page /health to contain the word \"ok\". Change it under Advanced config when setting up the environment, or in .deploy/config (HEALTH_PATH, HEALTH_MATCH).",
+    },
     entry! {
         code: "SSH_PERMISSION_DENIED",
         pattern: r"(?i)Permission denied \(publickey",
@@ -186,3 +194,16 @@ static CATALOG: Lazy<Vec<CatalogEntry>> = Lazy::new(|| vec![
         hint: "Usually means a required env var isn't set on the server, or a template left a placeholder. Check the line number in the output above — it'll tell you which variable. If it's `$6` or similar, that's a missing positional arg, usually from the setup-server invocation.",
     },
 ]);
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+
+    #[test]
+    fn matches_unhealthy_deploy_before_errors_in_app_logs() {
+        let log = "Pulling ghcr.io/a/b:staging...\n\
+                   Health check failed: myapp-app (restarting) did not answer /health with 'ok' within 60s.\n\
+                   --- Last 30 lines of myapp-app logs ---\n  Error: address already in use";
+        assert_eq!(match_error(log).unwrap().code, "APP_UNHEALTHY");
+    }
+}

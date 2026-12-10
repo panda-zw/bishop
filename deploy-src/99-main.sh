@@ -1442,51 +1442,85 @@ cmd_deploy() {
 
   # --- Deploy ---
   info "Deploying on server..."
-  # Build data directory creation commands from config
-  local data_dir_cmds=""
-  for dir in ${DATA_DIRS:-}; do
-    data_dir_cmds="${data_dir_cmds}mkdir -p /mnt/data/apps/${APP_NAME}/${dir}; "
-  done
-  # Empty positional args collapse during SSH transport — substitute a harmless
-  # no-op so the remote shell always sees six args under `set -u`.
-  [ -z "$data_dir_cmds" ] && data_dir_cmds=":"
-
-  remote bash -s -- "$full_image" "$APP_NAME" "$APP_DIR" "$HEALTH_PATH" "$APP_PORT" "$data_dir_cmds" <<'REMOTE_SCRIPT'
+  # Values reach the server as `printf %q` assignments at the top of the
+  # script rather than as ssh arguments: ssh joins its arguments with spaces
+  # and the remote shell re-splits them, which mangled DATA_DIRS and any
+  # HEALTH_PATH containing `&`, `?` or `;`.
+  local remote_rc=0
+  {
+    printf '%s=%q\n' \
+      FULL_IMAGE "$full_image" \
+      APP_NAME "$APP_NAME" \
+      APP_DIR "$APP_DIR" \
+      APP_PORT "$APP_PORT" \
+      HEALTH_PATH "$HEALTH_PATH" \
+      HEALTH_MATCH "$HEALTH_MATCH" \
+      DATA_DIRS "${DATA_DIRS:-}"
+    cat <<'REMOTE_SCRIPT'
 set -euo pipefail
-
-FULL_IMAGE="$1"
-APP_NAME="$2"
-APP_DIR="$3"
-HEALTH_PATH="$4"
-APP_PORT="$5"
-DATA_DIR_CMDS="$6"
 
 docker network create proxy 2>/dev/null || true
 docker network create shared-db 2>/dev/null || true
 
 # Create data directories
-eval "$DATA_DIR_CMDS" 2>/dev/null || true
+for dir in $DATA_DIRS; do
+  mkdir -p -- "/mnt/data/apps/${APP_NAME}/${dir}"
+done
 
 cd /opt/shared
 set -a; source .env; set +a
 docker compose up -d --remove-orphans
 
-cd ${APP_DIR}
+cd "${APP_DIR}"
 set -a; source .env; set +a
 export APP_VERSION="${FULL_IMAGE##*:}"
 
-docker compose -f docker-compose.prod.yml pull app 2>/dev/null || true
+echo "Pulling ${FULL_IMAGE}..."
+docker compose -f docker-compose.prod.yml pull app
 docker compose -f docker-compose.prod.yml up -d --remove-orphans
 
-docker image prune -f
+# Health check from the host, against the container's own IP. Running wget
+# inside the container fails for images that don't ship it (distroless,
+# slim Python/Node), so that is only the fallback when curl is missing.
+container="${APP_NAME}-app"
+health_get() {
+  local ip
+  ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$container" 2>/dev/null | awk '{print $1}')
+  if [ -n "$ip" ] && command -v curl >/dev/null 2>&1; then
+    curl -fsS --max-time 5 "http://${ip}:${APP_PORT}${HEALTH_PATH}" 2>/dev/null
+  else
+    docker exec "$container" wget -q -O- "http://localhost:${APP_PORT}${HEALTH_PATH}" 2>/dev/null
+  fi
+}
 
-sleep 10
-if docker exec ${APP_NAME}-app wget -q -O- "http://localhost:${APP_PORT}${HEALTH_PATH}" > /dev/null 2>&1; then
-  echo "Health check passed"
-else
-  echo "WARNING: Health check failed — check: docker logs ${APP_NAME}-app"
+echo "Waiting for the app to answer on ${HEALTH_PATH}..."
+healthy=0
+for _ in $(seq 1 12); do
+  sleep 5
+  if body=$(health_get) && printf '%s' "$body" | grep -qE -- "$HEALTH_MATCH"; then
+    healthy=1
+    break
+  fi
+done
+
+if [ "$healthy" != 1 ]; then
+  state=$(docker inspect -f '{{.State.Status}}' "$container" 2>/dev/null || echo "not found")
+  echo "Health check failed: ${container} (${state}) did not answer ${HEALTH_PATH} with '${HEALTH_MATCH}' within 60s."
+  echo "--- Last 30 lines of ${container} logs ---"
+  docker logs --tail 30 "$container" 2>&1 | sed 's/^/  /' || true
+  exit 3
 fi
+
+echo "Health check passed"
+docker image prune -f >/dev/null
 REMOTE_SCRIPT
+  } | remote bash -s || remote_rc=$?
+
+  case "$remote_rc" in
+    0) ;;
+    3) error "The new version is running but isn't healthy. Check the logs above, then fix the app or the health check settings (HEALTH_PATH, HEALTH_MATCH in .deploy/config)." ;;
+    *) error "Deploy failed on the server (exit ${remote_rc}). See the output above." ;;
+  esac
 
   echo ""
   info "Deployed ${APP_NAME} to ${ENV_NAME}!"
@@ -1772,9 +1806,12 @@ cmd_check() {
   echo ""
   echo -e "${BOLD}HTTP Health${NC}"
 
-  # Internal health check (via docker exec)
-  local internal_health
-  internal_health=$(remote "docker exec ${APP_NAME}-app wget -q -O- http://localhost:${APP_PORT}${HEALTH_PATH} 2>/dev/null" || echo "")
+  # Internal health check: from the host to the container's IP (falls back to
+  # wget inside the container when the host has no curl — many images don't
+  # ship wget, so that can't be the default).
+  local internal_health health_url_path
+  health_url_path=$(printf '%q' "${APP_PORT}${HEALTH_PATH}")
+  internal_health=$(remote "c=${APP_NAME}-app; ip=\$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' \$c 2>/dev/null | awk '{print \$1}'); if [ -n \"\$ip\" ] && command -v curl >/dev/null 2>&1; then curl -fsS --max-time 5 http://\$ip:${health_url_path} 2>/dev/null; else docker exec \$c wget -q -O- http://localhost:${health_url_path} 2>/dev/null; fi" || echo "")
   if echo "$internal_health" | grep -qE "${HEALTH_MATCH}"; then
     check_pass "Internal health check (app:${APP_PORT}${HEALTH_PATH}) — OK"
   elif [ -n "$internal_health" ]; then
@@ -1889,6 +1926,11 @@ cmd_check() {
     fi
   fi
   echo ""
+
+  # Bishop reads the exit code to colour the result.
+  if [ "$fail" -gt 0 ]; then
+    exit 1
+  fi
 }
 
 # =============================================================================
