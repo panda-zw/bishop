@@ -74,7 +74,19 @@ mod imp {
             );
             if !class_addMethod(cls, sel!(applicationDidBecomeActive:), imp, c"v@:@".as_ptr()).as_bool() {
                 tracing::warn!("app delegate already answers applicationDidBecomeActive:");
+                return;
             }
+            // NSApplication subscribes its delegate to notifications only for
+            // the methods it had when it became the delegate, so subscribe
+            // the new one explicitly.
+            let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+            let name: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: c"NSApplicationDidBecomeActiveNotification".as_ptr()];
+            if center.is_null() || name.is_null() {
+                tracing::warn!("couldn't subscribe to app activation");
+                return;
+            }
+            let none: *mut AnyObject = std::ptr::null_mut();
+            let _: () = msg_send![center, addObserver: delegate, selector: sel!(applicationDidBecomeActive:), name: name, object: none];
         }
     }
 }
