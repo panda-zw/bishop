@@ -4,6 +4,7 @@ mod config;
 mod db;
 mod deploy_script;
 mod errors;
+mod fsutil;
 mod paths;
 mod runner;
 mod shell_path;

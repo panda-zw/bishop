@@ -5,11 +5,20 @@
 //!   - `Dockerfile` at the project root.
 //!
 //! We don't invent new locations — we write where the CLI expects to find them.
+//!
+//! Writes are atomic, and a file whose content changes is first saved as
+//! `<file>.bak`, so a hand-edited Dockerfile or compose file isn't lost.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 fn err<E: std::fmt::Display>(e: E) -> String { format!("{}", e) }
+
+/// Create parent folders, then write with a `.bak` of different content.
+fn save(path: &Path, content: &str, mode: Option<u32>) -> Result<(), String> {
+    if let Some(parent) = path.parent() { fs::create_dir_all(parent).map_err(err)?; }
+    crate::fsutil::write_with_backup(path, content.as_bytes(), mode).map(|_| ()).map_err(err)
+}
 
 /// Canonicalize the caller-supplied project path and confirm it's an existing
 /// directory. This turns a renderer-supplied path into an absolute, symlink-
@@ -57,8 +66,7 @@ pub fn read_compose_file(project_path: String) -> Result<Option<String>, String>
 pub fn write_compose_file(project_path: String, content: String) -> Result<(), String> {
     let root = canonical_project(&project_path)?;
     let p = root.join(compose_rel());
-    if let Some(parent) = p.parent() { fs::create_dir_all(parent).map_err(err)?; }
-    fs::write(&p, content).map_err(err)
+    save(&p, &content, None)
 }
 
 #[tauri::command]
@@ -79,7 +87,7 @@ pub fn read_dockerfile(project_path: String) -> Result<Option<String>, String> {
 #[tauri::command]
 pub fn write_dockerfile(project_path: String, content: String) -> Result<(), String> {
     let root = canonical_project(&project_path)?;
-    fs::write(root.join(dockerfile_rel()), content).map_err(err)
+    save(&root.join(dockerfile_rel()), &content, None)
 }
 
 // -------------------------------------------------------------------------
@@ -127,8 +135,7 @@ pub fn read_shared_compose(project_path: String) -> Result<Option<String>, Strin
 pub fn write_shared_compose(project_path: String, content: String) -> Result<(), String> {
     let root = canonical_project(&project_path)?;
     let p = root.join(shared_compose_rel());
-    if let Some(parent) = p.parent() { fs::create_dir_all(parent).map_err(err)?; }
-    fs::write(&p, content).map_err(err)
+    save(&p, &content, None)
 }
 
 #[tauri::command]
@@ -143,8 +150,7 @@ pub fn read_shared_traefik(project_path: String) -> Result<Option<String>, Strin
 pub fn write_shared_traefik(project_path: String, content: String) -> Result<(), String> {
     let root = canonical_project(&project_path)?;
     let p = root.join(shared_traefik_rel());
-    if let Some(parent) = p.parent() { fs::create_dir_all(parent).map_err(err)?; }
-    fs::write(&p, content).map_err(err)
+    save(&p, &content, None)
 }
 
 #[tauri::command]
@@ -159,18 +165,8 @@ pub fn read_shared_init_db(project_path: String) -> Result<Option<String>, Strin
 pub fn write_shared_init_db(project_path: String, content: String) -> Result<(), String> {
     let root = canonical_project(&project_path)?;
     let p = root.join(shared_init_db_rel());
-    if let Some(parent) = p.parent() { fs::create_dir_all(parent).map_err(err)?; }
-    fs::write(&p, content).map_err(err)?;
-
-    // Make sure the script is executable so `setup-server` can chmod-preserve it.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&p).map_err(err)?.permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&p, perms).map_err(err)?;
-    }
-    Ok(())
+    // Executable so `setup-server` can chmod-preserve it.
+    save(&p, &content, Some(0o755))
 }
 
 // -------------------------------------------------------------------------
@@ -195,5 +191,5 @@ pub fn read_dockerignore(project_path: String) -> Result<Option<String>, String>
 #[tauri::command]
 pub fn write_dockerignore(project_path: String, content: String) -> Result<(), String> {
     let root = canonical_project(&project_path)?;
-    fs::write(root.join(dockerignore_rel()), content).map_err(err)
+    save(&root.join(dockerignore_rel()), &content, None)
 }

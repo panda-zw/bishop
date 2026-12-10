@@ -9,7 +9,6 @@ use anyhow::{anyhow, Context, Result};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -129,23 +128,9 @@ fn backup_bad_file(path: &Path, bytes: &[u8]) -> Option<PathBuf> {
     }
 }
 
-/// Write `bytes` to `path` via a temp file in the same directory + rename,
-/// so a crash mid-write never leaves a truncated file behind.
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let dir = path.parent().ok_or_else(|| anyhow!("no parent dir for {}", path.display()))?;
-    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let tmp = dir.join(format!(".{}.tmp-{}-{}", name, std::process::id(), uuid::Uuid::new_v4().simple()));
-    let res = (|| -> Result<()> {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    res.with_context(|| format!("couldn't write {}", path.display()))
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    crate::fsutil::write_atomic(path, bytes, None)
+        .with_context(|| format!("couldn't write {}", path.display()))
 }
 
 #[cfg(test)]
