@@ -2,6 +2,45 @@
   import { terminals, type PanelLayout } from "../terminals.svelte";
   import TerminalTab from "./TerminalTab.svelte";
   import HostPicker from "./HostPicker.svelte";
+  import { confirmDialog } from "../confirm.svelte";
+  import { menuKeys } from "../menu";
+
+  /// Closing a live session ends whatever is running in it, so ask first.
+  /// (tmux-backed tabs keep their programs alive on the server.)
+  async function requestClose(tab: import("../terminals.svelte").TerminalTab) {
+    if (tab.status === "open" && !tab.target.use_tmux) {
+      const ok = await confirmDialog.ask({
+        title: `Close "${tab.label}"?`,
+        message: "This ends the session. Anything still running in it will stop.",
+        confirmLabel: "Close tab",
+        destructive: true,
+      });
+      if (!ok) return;
+    }
+    terminals.closeTab(tab.id);
+  }
+
+  function statusText(s: string) {
+    return s === "open" ? "connected" : s === "connecting" ? "connecting" : s === "error" ? "connection failed" : "session ended";
+  }
+
+  function onTabsKey(e: KeyboardEvent) {
+    if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+    const tabs = terminals.tabs;
+    if (tabs.length < 2) return;
+    const i = tabs.findIndex(t => t.id === terminals.activeId);
+    const next = tabs[(i + (e.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length];
+    e.preventDefault();
+    terminals.setActive(next.id);
+    queueMicrotask(() => document.getElementById(`term-tab-${next.id}`)?.focus());
+  }
+
+  function onResizeKey(e: KeyboardEvent) {
+    if (terminals.maximized) return;
+    const step = e.shiftKey ? 100 : 20;
+    if (e.key === "ArrowUp") { e.preventDefault(); terminals.setPanelHeight(terminals.panelHeight + step); }
+    else if (e.key === "ArrowDown") { e.preventDefault(); terminals.setPanelHeight(terminals.panelHeight - step); }
+  }
 
   let pickerOpen = $state(false);
   let layoutMenuOpen = $state(false);
@@ -137,7 +176,8 @@
   const isSplit = $derived(terminals.layout !== "single" && terminals.tabs.length > 1);
 </script>
 
-<!-- Drag handle — hidden when panel closed or maximized -->
+<!-- Drag handle — hidden when panel closed or maximized. A focusable separator is the ARIA "window splitter" pattern. -->
+<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
 <div
   class="h-1.5 shrink-0 bg-border hover:bg-ring/50 cursor-row-resize {terminals.open && !terminals.maximized ? '' : 'hidden'} {dragging ? 'bg-ring/50' : ''}"
   onpointerdown={onDragStart}
@@ -147,16 +187,21 @@
   role="separator"
   aria-orientation="horizontal"
   aria-label="Resize terminal panel"
+  aria-valuenow={terminals.panelHeight}
+  aria-valuemin={160}
+  aria-valuemax={2000}
+  tabindex="0"
+  onkeydown={onResizeKey}
 ></div>
 
 <section
   class="flex flex-col border-t border-border bg-card {terminals.open ? '' : 'hidden'} {terminals.maximized ? 'flex-1 min-h-0' : 'shrink-0'}"
-  style={terminals.maximized ? "" : `height: ${terminals.panelHeight}px;`}
+  style={terminals.maximized ? "" : `height: min(${terminals.panelHeight}px, calc(100vh - 140px));`}
   aria-label="Terminal"
 >
   <!-- Tab bar -->
   <div class="flex items-center gap-1 pl-2 pr-2 border-b border-border min-h-[36px]">
-    <div class="flex items-center gap-0.5 flex-1 overflow-x-auto">
+    <div class="flex items-center gap-0.5 flex-1 overflow-x-auto" role="tablist" aria-label="Terminal sessions" tabindex="-1" onkeydown={onTabsKey}>
       {#each terminals.tabs as tab (tab.id)}
         {@const active = tab.id === terminals.activeId}
         <div
@@ -165,12 +210,17 @@
         >
           <button
             type="button"
-            class="flex items-center gap-2 min-w-0 focus-visible:outline-none"
+            role="tab"
+            id="term-tab-{tab.id}"
+            aria-selected={active}
+            tabindex={active ? 0 : -1}
+            class="flex items-center gap-2 min-w-0 rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
             onclick={() => terminals.setActive(tab.id)}
             ondblclick={() => startRename(tab.id, tab.label)}
             title={`${tab.subtitle}  ·  double-click to rename`}
           >
-            <span class="w-1.5 h-1.5 rounded-full shrink-0 {statusDot(tab.status)}"></span>
+            <span class="w-1.5 h-1.5 rounded-full shrink-0 {statusDot(tab.status)}" aria-hidden="true"></span>
+            <span class="sr-only">({statusText(tab.status)})</span>
             {#if renamingId === tab.id}
               <!-- svelte-ignore a11y_autofocus -->
               <input
@@ -200,7 +250,7 @@
           <button
             type="button"
             class="text-muted hover:text-err w-4 h-4 inline-flex items-center justify-center rounded-sm opacity-0 group-hover:opacity-100 focus-visible:opacity-100 text-[11px]"
-            onclick={(e) => { e.stopPropagation(); terminals.closeTab(tab.id); }}
+            onclick={(e) => { e.stopPropagation(); void requestClose(tab); }}
             aria-label="Close tab {tab.label}"
           >✕</button>
         </div>
@@ -271,6 +321,7 @@
         <button
           type="button"
           class="h-7 px-2 inline-flex items-center gap-1 rounded-md text-xs text-muted hover:text-foreground hover:bg-secondary"
+          onkeydown={(e) => { if (e.key === "ArrowDown" && !layoutMenuOpen) { e.preventDefault(); layoutMenuOpen = true; } }}
           onclick={() => (layoutMenuOpen = !layoutMenuOpen)}
           aria-haspopup="menu"
           aria-expanded={layoutMenuOpen}
@@ -282,12 +333,18 @@
           </svg>
         </button>
         {#if layoutMenuOpen}
-          <div class="absolute right-0 top-full mt-1 w-52 bishop-modal border rounded-md shadow-lg py-1 z-20">
+          <div
+            role="menu"
+            aria-label="Tab layout"
+            use:menuKeys={{ close: () => (layoutMenuOpen = false) }}
+            class="absolute right-0 top-full mt-1 w-52 bishop-modal border rounded-md shadow-lg py-1 z-20"
+          >
             {#each (["single", "rows", "cols", "grid"] as PanelLayout[]) as opt (opt)}
               <button
                 type="button"
-                role="menuitem"
-                class="w-full text-left px-3 py-1.5 text-xs hover:bg-secondary flex items-center gap-2
+                role="menuitemradio"
+                aria-checked={terminals.layout === opt}
+                class="w-full text-left px-3 py-1.5 text-xs hover:bg-secondary focus-visible:bg-secondary focus-visible:outline-none flex items-center gap-2
                   {terminals.layout === opt ? 'text-foreground' : 'text-muted'}"
                 onclick={() => { terminals.setLayout(opt); layoutMenuOpen = false; }}
               >
@@ -383,7 +440,7 @@
             <button type="button" class="text-muted hover:text-foreground" onclick={() => (pickerOpen = false)} aria-label="Close picker">✕</button>
           </div>
           <div class="flex-1 overflow-hidden">
-            <HostPicker onPick={() => (pickerOpen = false)} />
+            <HostPicker onPick={() => (pickerOpen = false)} onCancel={() => (pickerOpen = false)} />
           </div>
         </div>
       </div>

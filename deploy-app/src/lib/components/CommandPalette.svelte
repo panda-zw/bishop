@@ -32,7 +32,7 @@
   }
 
   function onKey(e: KeyboardEvent) {
-    if (e.key === "Escape") { palette.hide(); return; }
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); palette.hide(); return; }
     if (e.key === "ArrowDown") { e.preventDefault(); active = Math.min(active + 1, ranked.length - 1); }
     else if (e.key === "ArrowUp") { e.preventDefault(); active = Math.max(active - 1, 0); }
     else if (e.key === "Enter") { e.preventDefault(); if (ranked[active]) run(ranked[active].a); }
@@ -41,7 +41,7 @@
 
 {#if palette.open}
   <div
-    class="fixed inset-0 z-50 flex items-start justify-center pt-[15vh] p-4"
+    class="fixed inset-0 z-[58] flex items-start justify-center pt-[15vh] p-4"
     onclick={() => palette.hide()}
     role="presentation"
   >

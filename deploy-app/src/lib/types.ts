@@ -22,6 +22,15 @@ export interface Project {
   name: string;
   git_repo: string | null;
   remotes: Environment[];
+  /// Set when the project's .deploy config couldn't be loaded. `remotes` is
+  /// empty in that case.
+  error?: string;
+}
+
+/// Payload of `logs:<id>:end` and `metrics:<id>:end`.
+export interface StreamEnd {
+  ok: boolean;
+  message: string | null;
 }
 
 export interface Environment {

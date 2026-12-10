@@ -8,13 +8,17 @@
   import { dashActions } from "../stores.svelte";
   import { tasks } from "../tasks.svelte";
   import { toast } from "../toast.svelte";
+  import { confirmDialog, confirmDiscard } from "../confirm.svelte";
+  import { errText, rawError } from "../errors";
+  import { getSavedAcmeEmail, saveAcmeEmail, isValidEmail } from "../acme";
 
   interface Props { onClose: () => void }
   let { onClose }: Props = $props();
 
   let step = $state(0);
 
-  let projectPath = $state("");
+  /* svelte-ignore state_referenced_locally */
+  let projectPath = $state(dashActions.initPath ?? "");
   let envName = $state("staging");
   let sshUser = $state("root");
   let sshHost = $state("");
@@ -27,6 +31,18 @@
   let dataDirs = $state("");
   let autoSecrets = $state("JWT_SECRET");
   let domainTemplates = $state("");
+  /* svelte-ignore state_referenced_locally */
+  let acmeEmail = $state(getSavedAcmeEmail());
+  const acmeEmailBad = $derived(acmeEmail.trim() !== "" && !isValidEmail(acmeEmail));
+
+  // Opened for an existing folder (e.g. a project with no environments yet):
+  // suggest an app name straight away.
+  $effect(() => {
+    if (projectPath && !appName) {
+      const base = projectPath.split("/").filter(Boolean).pop()?.toLowerCase().replace(/_/g, "-") ?? "app";
+      appName = envName === "production" ? base : `${base}-${envName}`;
+    }
+  });
 
   let busy = $state(false);
   let error = $state<string | null>(null);
@@ -51,18 +67,24 @@
   }
 
   async function runStep(sub: "setup-server" | "setup-app") {
+    if (sub === "setup-server" && acmeEmailBad) {
+      toast.warn("Check the email address", "Fix it or leave it blank, then run this step again.");
+      return;
+    }
     try {
-      const id = await tasks.startCliStep(projectPath, sub, envName, {
+      if (sub === "setup-server") saveAcmeEmail(acmeEmail);
+      const id = await tasks.startCliStep(projectPath, sub, envName.trim(), {
         title: sub === "setup-server"
-          ? `Set up server — ${envName}`
-          : `Set up app — ${envName}`,
+          ? `Prepare server — ${envName}`
+          : `Prepare app — ${envName}`,
         description: sub === "setup-server"
-          ? `Installs Docker, Traefik, shared Postgres/Redis on ${sshUser}@${sshHost}.`
-          : `Bootstraps this app's config + .env on ${sshUser}@${sshHost}.`,
+          ? `Installing Docker, a web server (Traefik), Postgres and Redis on ${sshUser}@${sshHost}.`
+          : `Creating this app's folder and .env on ${sshUser}@${sshHost}.`,
+        acmeEmail: sub === "setup-server" ? (acmeEmail.trim() || null) : null,
       });
       if (sub === "setup-server") serverTaskId = id; else appTaskId = id;
     } catch (e) {
-      toast.error(`Failed to start ${sub}`, String(e));
+      toast.error(`Couldn't start the ${sub === "setup-server" ? "server" : "app"} setup`, errText(e));
     }
   }
 
@@ -81,7 +103,7 @@
   async function submit() {
     busy = true; error = null;
     try {
-      const proj = await api.initProject({
+      const input = {
         project_path: projectPath,
         env_name: envName.trim(),
         ssh_user: sshUser.trim(),
@@ -95,7 +117,26 @@
         data_dirs: dataDirs,
         auto_secrets: autoSecrets,
         domain_templates: domainTemplates,
-      });
+      };
+      let proj;
+      try {
+        proj = await api.initProject(input);
+      } catch (e) {
+        // The backend refuses to silently replace an existing environment.
+        if (/already exists/i.test(rawError(e))) {
+          const ok = await confirmDialog.ask({
+            title: `Replace the "${input.env_name}" environment?`,
+            message: `This project already has an environment called "${input.env_name}". Replacing it overwrites its saved server settings with what you entered here. Your code and the server itself are not touched.`,
+            confirmLabel: "Replace it",
+            cancelLabel: "Keep the existing one",
+            destructive: true,
+          });
+          if (!ok) { busy = false; return; }
+          proj = await api.initProject({ ...input, overwrite: true });
+        } else {
+          throw e;
+        }
+      }
 
       // Register project in Bishop's stored list (writes settings.json).
       try {
@@ -113,34 +154,50 @@
       }
 
       // Refresh list + select the new one.
-      app.projects = await api.listProjects();
+      await app.loadProjects();
       const picked = app.projects.find(p => p.path === proj.path);
-      if (picked) app.selectProject(picked);
+      // Select the environment just created, not whichever one is listed first.
+      if (picked) app.selectProject(picked, envName.trim());
       api.refreshTray().catch(() => {});
       created = true;
     } catch (e) {
-      error = String(e);
+      error = errText(e);
     } finally {
       busy = false;
     }
   }
 
-  function field(label: string, value: string) { return { label, value }; }
+  /// Anything entered that would be lost on close.
+  const dirty = $derived(!created && !busy && (
+    (projectPath !== (dashActions.initPath ?? "")) || sshHost.trim() !== "" || domain.trim() !== ""
+  ));
+
+  async function cancel() {
+    if (dirty && !(await confirmDiscard("what you've entered"))) return;
+    onClose();
+  }
+
+  function deployNow() {
+    const proj = app.projects.find(p => p.path === projectPath);
+    if (proj) app.selectProject(proj, envName.trim());
+    onClose();
+    void dashActions.deploy();
+  }
 </script>
 
-<Modal title="Setup new project" wide {onClose}>
+<Modal title="Set up a project" wide {onClose} {dirty}>
   <div class="p-5 space-y-5">
     {#if created}
       {@const canDeploy = serverState === "done" && appState === "done"}
       <div class="space-y-4">
         <div class="text-sm text-ok flex items-center gap-2">
           <span class="w-1.5 h-1.5 rounded-full bg-current"></span>
-          Project created. Bishop is tracking it.
+          Saved. Bishop is now tracking this project.
         </div>
         <div class="text-sm font-medium">Next steps</div>
         <div class="text-xs text-muted -mt-2">
-          Run these against <span class="font-mono text-foreground">{sshUser}@{sshHost}</span>.
-          Each step streams its output live — you can cancel at any time.
+          These run on <span class="font-mono text-foreground">{sshUser}@{sshHost}</span>.
+          You can watch each one live and stop it at any time.
         </div>
 
         <ol class="space-y-2">
@@ -154,9 +211,12 @@
               {serverState === 'done' ? '✓' : serverState === 'failed' ? '!' : '1'}
             </span>
             <div class="flex-1 min-w-0">
-              <div class="text-sm font-medium">Set up the server</div>
-              <div class="text-xs text-muted mt-0.5">Installs Docker, Traefik, Postgres, and Redis on the remote host. Takes ~3–5 minutes.</div>
-              <div class="text-[11px] text-muted font-mono mt-1.5">./deploy setup-server {envName}</div>
+              <div class="text-sm font-medium">Prepare the server</div>
+              <div class="text-xs text-muted mt-0.5">Installs Docker, a web server that handles https (Traefik), and shared database services (Postgres, Redis). Takes about 3–5 minutes.</div>
+              <details class="mt-1.5">
+                <summary class="text-[11px] text-muted cursor-pointer hover:text-foreground">Technical details</summary>
+                <div class="text-[11px] text-muted font-mono mt-1">./deploy setup-server {envName}</div>
+              </details>
             </div>
             <div class="flex items-center gap-2">
               {#if serverState === 'running' && serverTaskId}
@@ -183,9 +243,12 @@
               {appState === 'done' ? '✓' : appState === 'failed' ? '!' : '2'}
             </span>
             <div class="flex-1 min-w-0">
-              <div class="text-sm font-medium">Set up the app</div>
-              <div class="text-xs text-muted mt-0.5">Bootstraps this app's config and <span class="font-mono">.env</span> on the server.</div>
-              <div class="text-[11px] text-muted font-mono mt-1.5">./deploy setup-app {envName}</div>
+              <div class="text-sm font-medium">Prepare your app on the server</div>
+              <div class="text-xs text-muted mt-0.5">Creates the app's folder and its settings file (<span class="font-mono">.env</span>) on the server.</div>
+              <details class="mt-1.5">
+                <summary class="text-[11px] text-muted cursor-pointer hover:text-foreground">Technical details</summary>
+                <div class="text-[11px] text-muted font-mono mt-1">./deploy setup-app {envName}</div>
+              </details>
             </div>
             <div class="flex items-center gap-2">
               {#if appState === 'running' && appTaskId}
@@ -207,13 +270,13 @@
             <span class="w-6 h-6 shrink-0 rounded-full border border-border text-muted flex items-center justify-center text-[11px] font-semibold">3</span>
             <div class="flex-1 min-w-0">
               <div class="text-sm font-medium">First deploy</div>
-              <div class="text-xs text-muted mt-0.5">Builds, pushes, and starts the app. You can do this any time from the dashboard.</div>
+              <div class="text-xs text-muted mt-0.5">Builds your app and publishes it. You can also do this later from the dashboard.</div>
             </div>
             <Button
               size="sm"
               variant={canDeploy ? 'default' : 'outline'}
               disabled={!canDeploy}
-              onclick={() => { onClose(); dashActions.deploy(); }}
+              onclick={deployNow}
             >
               Deploy
             </Button>
@@ -227,9 +290,8 @@
     {:else}
       <div class="space-y-4">
         <div class="text-xs text-muted">
-          Writes <span class="font-mono text-foreground">.deploy/config</span>
-          and <span class="font-mono text-foreground">.deploy/remotes/{envName || "&lt;env&gt;"}</span>
-          in the selected folder.
+          Bishop saves these details in a <span class="font-mono text-foreground">.deploy</span> folder inside your project
+          (<span class="font-mono text-foreground">.deploy/remotes/{envName || "&lt;env&gt;"}</span>).
         </div>
 
         <Field label="Project folder" hint="The folder on your computer containing the app's code.">
@@ -246,7 +308,7 @@
           <Field label="App name on server" hint="The unique name this app uses for its containers and folders on the server.">
             <Input placeholder="my-app-staging" bind:value={appName} />
           </Field>
-          <Field label="SSH user" hint="The login user on the server. Usually root or a deploy user.">
+          <Field label="Login name" hint="The account used to log into the server. Usually root, or a deploy user.">
             <Input bind:value={sshUser} />
           </Field>
           <Field label="Server address" hint="The server's IP address or domain name.">
@@ -256,16 +318,26 @@
             <Field
               label="Public domain"
               optional
-              hint="The domain your app will be reachable at. Make sure DNS is already pointing at the server. Leave blank if you're using IP-based access."
+              hint="The web address people will use. Its DNS settings must already point at the server's address. Leave blank to use the server's IP address instead."
             >
               <Input placeholder="staging.example.com" bind:value={domain} />
             </Field>
+          </div>
+          <div class="col-span-2">
+            <Field
+              label="Email for SSL certificate notices"
+              optional
+              hint="Let's Encrypt (the free service that provides https) uses it to warn you if a certificate is about to expire. Never shared."
+            >
+              <Input type="email" placeholder="you@example.com" bind:value={acmeEmail} aria-invalid={acmeEmailBad ? "true" : undefined} />
+            </Field>
+            {#if acmeEmailBad}<div class="text-[11px] text-err mt-1" role="alert">That doesn't look like an email address.</div>{/if}
           </div>
         </div>
 
         <details class="text-sm">
           <summary class="cursor-pointer text-xs font-medium text-muted hover:text-foreground select-none rounded-sm px-1 py-0.5 -mx-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50">
-            Advanced config <span class="text-muted/70 font-normal">— only change these if you know you need to</span>
+            Advanced config <span class="text-muted font-normal">— only change these if you know you need to</span>
           </summary>
           <div class="grid grid-cols-2 gap-4 mt-3 pt-3 border-t border-border">
             <Field label="App port" hint="The port your app listens on inside its container. Most web apps use 3000 or 8000.">
@@ -317,18 +389,18 @@
         </details>
 
         {#if error}
-          <div class="text-xs text-err border border-err/30 bg-err/10 rounded-md px-3 py-2 font-mono">{error}</div>
+          <div class="text-xs text-err border border-err/30 bg-err/10 rounded-md px-3 py-2" role="alert">{error}</div>
         {/if}
       </div>
     {/if}
   </div>
   {#snippet footer()}
     {#if !created}
-      <Button size="sm" variant="outline" onclick={onClose} disabled={busy}>Cancel</Button>
+      <Button size="sm" variant="outline" onclick={cancel} disabled={busy}>Cancel</Button>
       <Button size="sm"
-        disabled={busy || !projectPath || !envName || !sshHost || !appName}
+        disabled={busy || !projectPath || !envName || !sshHost || !appName || acmeEmailBad}
         onclick={submit}
-      >{busy ? "Creating…" : "Create"}</Button>
+      >{busy ? "Saving…" : "Save"}</Button>
     {/if}
   {/snippet}
 </Modal>

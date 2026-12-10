@@ -6,7 +6,9 @@
  * workspace component stays mounted. Closing a tab kills its PTY.
  */
 
-import { api, onTermOut, onTermExit } from "./api";
+import { api, openStream, onTermOut, onTermExit } from "./api";
+import { b64ToBytes } from "./b64";
+import { rawError } from "./errors";
 import type { TerminalTarget } from "./types";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 
@@ -21,8 +23,10 @@ export interface TerminalTab {
   status: "connecting" | "open" | "closed" | "error";
   errorMsg?: string;
   createdAt: number;
+  /// Bumped to ask the mounted TerminalTab to (re)start the session.
+  reconnectKey: number;
   onOut: ((bytes: Uint8Array) => void) | null;
-  onExit: (() => void) | null;
+  onExit: ((code: number) => void) | null;
   unlistenOut: UnlistenFn | null;
   unlistenExit: UnlistenFn | null;
 }
@@ -34,6 +38,12 @@ export function hostKeyFor(target: TerminalTarget): string {
   const host = target.host ?? "";
   const port = target.port ?? 22;
   return `${user}@${host}:${port}`;
+}
+
+/// Scrollback is stored per tab (not per host) so two tabs to the same host
+/// don't overwrite each other's history.
+export function scrollbackKeyFor(tab: { hostKey: string; id: string }): string {
+  return `${tab.hostKey}#${tab.id}`;
 }
 
 export type PanelLayout = "single" | "rows" | "cols" | "grid";
@@ -68,7 +78,9 @@ function createTerminals() {
   // Non-reactive auxiliary state.
   let preMaxHeight = 360;
   let seq = 0;
-  const replayedHosts = new Set<string>();
+  /// tab id -> stream id of a PTY that's being started. Lets closeTab kill a
+  /// PTY whose start() hasn't resolved yet.
+  const connecting = new Map<string, string>();
 
   try {
     const v = Number(localStorage.getItem("bishop-terminal-height"));
@@ -102,6 +114,7 @@ function createTerminals() {
             replayScrollback: true,
             status: "connecting",
             createdAt: Date.now(),
+            reconnectKey: 0,
             onOut: null, onExit: null,
             unlistenOut: null, unlistenExit: null,
           });
@@ -163,12 +176,15 @@ function createTerminals() {
 
     // ---- visibility ----
     show() { state.open = true; persistTabs(); },
-    hide() { state.open = false; persistTabs(); },
-    toggle() { state.open = !state.open; persistTabs(); },
+    /// Hiding also un-maximizes — a maximized panel hides the dashboard, so
+    /// hiding it while maximized would leave a blank window.
+    hide() { state.open = false; state.maximized = false; persistTabs(); },
+    toggle() { if (state.open) self.hide(); else self.show(); },
 
     // ---- resize / maximize ----
     setPanelHeight(px: number) {
-      state.panelHeight = Math.max(160, Math.min(2000, px));
+      const ceiling = Math.max(160, (typeof window !== "undefined" ? window.innerHeight : 1000) - 140);
+      state.panelHeight = Math.max(160, Math.min(ceiling, px));
       try { localStorage.setItem("bishop-terminal-height", String(state.panelHeight)); } catch {}
     },
 
@@ -176,6 +192,7 @@ function createTerminals() {
       if (state.maximized) return;
       preMaxHeight = state.panelHeight;
       state.maximized = true;
+      state.open = true;
     },
     restore() {
       if (!state.maximized) return;
@@ -198,15 +215,25 @@ function createTerminals() {
       persistTabs();
     },
 
+
     addOrFocusTab(target: TerminalTarget, label: string, subtitle: string): TerminalTab {
-      const existing = state.tabs.find(t =>
-        sameTarget(t.target, target) && t.status !== "closed" && t.status !== "error"
-      );
-      if (existing) {
-        state.activeId = existing.id;
+      const same = state.tabs.filter(t => sameTarget(t.target, target));
+      const live = same.find(t => t.status !== "closed" && t.status !== "error");
+      if (live) {
+        state.activeId = live.id;
         state.open = true;
         persistTabs();
-        return existing;
+        return live;
+      }
+      // A dead tab to the same place is reused (reconnected) instead of
+      // piling up another one next to it.
+      const dead = same[0];
+      if (dead) {
+        state.activeId = dead.id;
+        state.open = true;
+        persistTabs();
+        self.reconnect(dead.id);
+        return self.byId(dead.id) ?? dead;
       }
       return self.addTab(target, label, subtitle);
     },
@@ -214,8 +241,6 @@ function createTerminals() {
     addTab(target: TerminalTarget, label: string, subtitle: string): TerminalTab {
       const id = `tab-${++seq}`;
       const hostKey = hostKeyFor(target);
-      const replayScrollback = !replayedHosts.has(hostKey);
-      replayedHosts.add(hostKey);
       const tab: TerminalTab = {
         id,
         streamId: null,
@@ -223,9 +248,11 @@ function createTerminals() {
         subtitle,
         target,
         hostKey,
-        replayScrollback,
+        // Only tabs restored from a previous launch replay saved output.
+        replayScrollback: false,
         status: "connecting",
         createdAt: Date.now(),
+        reconnectKey: 0,
         onOut: null, onExit: null,
         unlistenOut: null, unlistenExit: null,
       };
@@ -248,51 +275,95 @@ function createTerminals() {
       if (!tab) return;
 
       state.tabs = state.tabs.filter(t => t.id !== id);
-      const stillUsed = state.tabs.some(t => t.hostKey === tab.hostKey);
-      if (!stillUsed) replayedHosts.delete(tab.hostKey);
       if (state.activeId === id) {
         state.activeId = state.tabs[state.tabs.length - 1]?.id ?? null;
       }
-      if (state.tabs.length === 0) state.open = false;
+      if (state.tabs.length === 0) { state.open = false; state.maximized = false; }
       persistTabs();
 
       try { tab.unlistenOut?.(); } catch {}
       try { tab.unlistenExit?.(); } catch {}
       if (tab.streamId) { api.termClose(tab.streamId).catch(() => {}); }
+      // Closed while still connecting: kill the PTY that's being started
+      // (connect() also checks for this once the start call resolves).
+      const pending = connecting.get(id);
+      if (pending) {
+        connecting.delete(id);
+        api.termClose(pending).catch(() => {});
+      }
+      api.clearScrollback(scrollbackKeyFor(tab)).catch(() => {});
+    },
+
+    /// Ask the mounted TerminalTab to start a fresh session for a tab whose
+    /// session ended or failed.
+    reconnect(id: string) {
+      const tab = self.byId(id);
+      if (!tab) return;
+      try { tab.unlistenOut?.(); } catch {}
+      try { tab.unlistenExit?.(); } catch {}
+      if (tab.streamId) api.termClose(tab.streamId).catch(() => {});
+      self.updateTab(id, {
+        streamId: null,
+        status: "connecting",
+        errorMsg: undefined,
+        reconnectKey: tab.reconnectKey + 1,
+        unlistenOut: null, unlistenExit: null,
+      });
     },
 
     // ---- PTY session bridging ----
-    async startSession(tab: TerminalTab, cols: number, rows: number): Promise<string> {
-      const current = self.byId(tab.id);
-      if (current?.streamId) return current.streamId;
+    /// Start a PTY for the tab. The stream id is chosen here and the output +
+    /// exit listeners are registered BEFORE the backend is asked to start, so
+    /// an early failure (bad host, host-key prompt, instant exit) is seen.
+    async connect(
+      id: string,
+      cols: number,
+      rows: number,
+      onOut: (bytes: Uint8Array) => void,
+      onExit: (code: number) => void,
+    ): Promise<string> {
+      const tab = self.byId(id);
+      if (!tab) throw new Error("Tab was closed.");
+      try { tab.unlistenOut?.(); } catch {}
+      try { tab.unlistenExit?.(); } catch {}
+
+      const streamId = crypto.randomUUID();
+      connecting.set(id, streamId);
+      self.updateTab(id, { status: "connecting", errorMsg: undefined, streamId: null });
+
+      let exitedWith: number | null = null;
+      let opened;
       try {
-        const streamId = await api.startTerminal(tab.target, cols, rows);
-        self.updateTab(tab.id, { streamId, status: "open" });
-        return streamId;
+        opened = await openStream(
+          (sid) => [
+            onTermOut(sid, (b64) => onOut(b64ToBytes(b64))),
+            onTermExit(sid, (code) => { exitedWith = code ?? 0; onExit(exitedWith); }),
+          ],
+          (sid) => api.startTerminal(tab.target, cols, rows, sid),
+          streamId,
+        );
       } catch (e) {
-        self.updateTab(tab.id, { status: "error", errorMsg: String(e) });
+        if (connecting.get(id) === streamId) connecting.delete(id);
+        if (self.byId(id)) self.updateTab(id, { status: "error", errorMsg: rawError(e) });
         throw e;
       }
-    },
 
-    async attachListeners(
-      id: string,
-      streamId: string,
-      onOut: (bytes: Uint8Array) => void,
-      onExit: () => void,
-    ) {
-      const prev = self.byId(id);
-      if (prev?.unlistenOut) { try { prev.unlistenOut(); } catch {} }
-      if (prev?.unlistenExit) { try { prev.unlistenExit(); } catch {} }
-
-      const unlistenOut = await onTermOut(streamId, (b64) => {
-        const bin = atob(b64);
-        const arr = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-        onOut(arr);
+      const stillWanted = connecting.get(id) === streamId && !!self.byId(id);
+      if (connecting.get(id) === streamId) connecting.delete(id);
+      if (!stillWanted) {
+        // Tab was closed (or reconnected) while the PTY was starting.
+        opened.unlisten();
+        api.termClose(streamId).catch(() => {});
+        throw new Error("Tab was closed.");
+      }
+      self.updateTab(id, {
+        streamId,
+        status: exitedWith !== null ? "closed" : "open",
+        unlistenOut: opened.unlisten,
+        unlistenExit: null,
+        onOut, onExit,
       });
-      const unlistenExit = await onTermExit(streamId, () => onExit());
-      self.updateTab(id, { unlistenOut, unlistenExit, onOut, onExit });
+      return streamId;
     },
   };
 

@@ -1,9 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
-  Project, Container, EnvLine, DeployDone, DeployRow,
+  Project, Container, EnvLine, DeployDone, DeployRow, StreamEnd,
   TerminalTarget, SavedHost, SshConfigHost, BishopError,
 } from "./types";
+import { splitLines } from "./lines";
 
 export interface SshTestResult {
   ok: boolean;
@@ -18,12 +19,12 @@ export const api = {
   removeProject: (path: string) => invoke<void>("remove_project", { path }),
   getContainers: (projectPath: string, env: string) =>
     invoke<Container[]>("get_containers", { projectPath, env }),
-  startLogStream: (projectPath: string, env: string, service: string) =>
-    invoke<string>("start_log_stream", { projectPath, env, service }),
+  startLogStream: (projectPath: string, env: string, service: string, streamId?: string) =>
+    invoke<string>("start_log_stream", { projectPath, env, service, streamId }),
   stopLogStream: (streamId: string) =>
     invoke<void>("stop_log_stream", { streamId }),
-  startDeploy: (projectPath: string, env: string) =>
-    invoke<string>("start_deploy", { projectPath, env }),
+  startDeploy: (projectPath: string, env: string, streamId?: string) =>
+    invoke<string>("start_deploy", { projectPath, env, streamId }),
   cancelDeploy: (streamId: string) =>
     invoke<void>("cancel_deploy", { streamId }),
   restartService: (projectPath: string, env: string, service: string) =>
@@ -38,24 +39,24 @@ export const api = {
     invoke<DeployRow[]>("list_deploys", { projectPath, env }),
   getDeployLog: (id: number) =>
     invoke<string | null>("get_deploy_log", { id }),
-  startHealthCheck: (projectPath: string, env: string) =>
-    invoke<string>("start_health_check", { projectPath, env }),
+  startHealthCheck: (projectPath: string, env: string, streamId?: string) =>
+    invoke<string>("start_health_check", { projectPath, env, streamId }),
   cancelHealthCheck: (streamId: string) =>
     invoke<void>("cancel_health_check", { streamId }),
-  startTerminal: (target: TerminalTarget, cols: number, rows: number) =>
-    invoke<string>("start_terminal", { target, cols, rows }),
+  startTerminal: (target: TerminalTarget, cols: number, rows: number, streamId?: string) =>
+    invoke<string>("start_terminal", { target, cols, rows, streamId }),
   termWrite: (streamId: string, data: string) =>
     invoke<void>("term_write", { streamId, data }),
   termResize: (streamId: string, cols: number, rows: number) =>
     invoke<void>("term_resize", { streamId, cols, rows }),
   termClose: (streamId: string) =>
     invoke<void>("term_close", { streamId }),
-  startMetrics: (projectPath: string, env: string) =>
-    invoke<string>("start_metrics", { projectPath, env }),
+  startMetrics: (projectPath: string, env: string, streamId?: string) =>
+    invoke<string>("start_metrics", { projectPath, env, streamId }),
   stopMetrics: (streamId: string) =>
     invoke<void>("stop_metrics", { streamId }),
-  testSsh: (user: string, host: string) =>
-    invoke<SshTestResult>("test_ssh", { user, host }),
+  testSsh: (user: string, host: string, port?: number | null, identityFile?: string | null) =>
+    invoke<SshTestResult>("test_ssh", { user, host, port: port ?? undefined, identityFile: identityFile || undefined }),
   cloneSample: (destParent: string, folderName: string) =>
     invoke<string>("clone_sample", { destParent, folderName }),
   pasteFileLocal: (data: string, filename: string) =>
@@ -68,8 +69,11 @@ export const api = {
   updateRemote: (input: UpdateRemoteInput) => invoke<Project>("update_remote", { input }),
   pingEnv: (projectPath: string, env: string) =>
     invoke<boolean>("ping_env", { projectPath, env }),
-  startCliStep: (projectPath: string, subcommand: string, env: string) =>
-    invoke<string>("start_cli_step", { projectPath, subcommand, env }),
+  startCliStep: (
+    projectPath: string, subcommand: string, env: string,
+    streamId?: string, acmeEmail?: string | null,
+  ) =>
+    invoke<string>("start_cli_step", { projectPath, subcommand, env, streamId, acmeEmail: acmeEmail || undefined }),
   cancelCliStep: (streamId: string) =>
     invoke<void>("cancel_cli_step", { streamId }),
   installDeployScript: (projectPath: string) =>
@@ -143,81 +147,113 @@ export interface InitProjectInput {
   data_dirs?: string | null;
   auto_secrets?: string | null;
   domain_templates?: string | null;
+  /// Replace an existing environment of the same name. Without it the backend
+  /// rejects with "An environment named '<env>' already exists."
+  overwrite?: boolean;
 }
 
-export async function onLogLine(
-  streamId: string,
-  cb: (line: string) => void,
-): Promise<UnlistenFn> {
-  return listen<string>(`logs:${streamId}`, (e) => cb(e.payload));
+/// ---------------------------------------------------------------------------
+/// Event listeners. Line streams (logs / deploy / health / step) may deliver
+/// several lines per event, joined by "\n"; the callbacks below always get one
+/// line at a time. Terminal output stays base64.
+/// ---------------------------------------------------------------------------
+
+function lineListener(event: string, cb: (line: string) => void): Promise<UnlistenFn> {
+  return listen<string>(event, (e) => {
+    for (const line of splitLines(e.payload)) cb(line);
+  });
 }
 
-export async function onDeployLine(
-  streamId: string,
-  cb: (line: string) => void,
-): Promise<UnlistenFn> {
-  return listen<string>(`deploy:${streamId}`, (e) => cb(e.payload));
+export function onLogLine(streamId: string, cb: (line: string) => void): Promise<UnlistenFn> {
+  return lineListener(`logs:${streamId}`, cb);
 }
 
-export async function onDeployDone(
-  streamId: string,
-  cb: (result: DeployDone) => void,
-): Promise<UnlistenFn> {
+export function onLogEnd(streamId: string, cb: (end: StreamEnd) => void): Promise<UnlistenFn> {
+  return listen<StreamEnd>(`logs:${streamId}:end`, (e) => cb(e.payload));
+}
+
+export function onDeployLine(streamId: string, cb: (line: string) => void): Promise<UnlistenFn> {
+  return lineListener(`deploy:${streamId}`, cb);
+}
+
+export function onDeployDone(streamId: string, cb: (result: DeployDone) => void): Promise<UnlistenFn> {
   return listen<DeployDone>(`deploy:${streamId}:done`, (e) => cb(e.payload));
 }
 
-export async function onDeployError(
-  streamId: string,
-  cb: (err: import("./types").BishopError) => void,
-): Promise<UnlistenFn> {
-  return listen<import("./types").BishopError>(`deploy:${streamId}:error`, (e) => cb(e.payload));
+export function onDeployError(streamId: string, cb: (err: BishopError) => void): Promise<UnlistenFn> {
+  return listen<BishopError>(`deploy:${streamId}:error`, (e) => cb(e.payload));
 }
 
-export async function onHealthLine(
-  streamId: string,
-  cb: (line: string) => void,
-): Promise<UnlistenFn> {
-  return listen<string>(`health:${streamId}`, (e) => cb(e.payload));
+export function onHealthLine(streamId: string, cb: (line: string) => void): Promise<UnlistenFn> {
+  return lineListener(`health:${streamId}`, cb);
 }
 
-export async function onHealthDone(
-  streamId: string,
-  cb: (result: DeployDone) => void,
-): Promise<UnlistenFn> {
+export function onHealthDone(streamId: string, cb: (result: DeployDone) => void): Promise<UnlistenFn> {
   return listen<DeployDone>(`health:${streamId}:done`, (e) => cb(e.payload));
 }
 
-export async function onTermOut(
-  streamId: string,
-  cb: (b64: string) => void,
-): Promise<UnlistenFn> {
+export function onTermOut(streamId: string, cb: (b64: string) => void): Promise<UnlistenFn> {
   return listen<string>(`term:${streamId}:out`, (e) => cb(e.payload));
 }
 
-export async function onTermExit(
-  streamId: string,
-  cb: (code: number) => void,
-): Promise<UnlistenFn> {
+export function onTermExit(streamId: string, cb: (code: number) => void): Promise<UnlistenFn> {
   return listen<number>(`term:${streamId}:exit`, (e) => cb(e.payload));
 }
 
-export async function onMetrics(
-  streamId: string,
-  cb: (json: string) => void,
-): Promise<UnlistenFn> {
-  return listen<string>(`metrics:${streamId}`, (e) => cb(e.payload));
+export function onMetrics(streamId: string, cb: (json: string) => void): Promise<UnlistenFn> {
+  return listen<string>(`metrics:${streamId}`, (e) => {
+    // One JSON object per line; tolerate several joined by "\n".
+    for (const line of splitLines(e.payload)) cb(line);
+  });
 }
 
-export async function onStepLine(
-  streamId: string,
-  cb: (line: string) => void,
-): Promise<UnlistenFn> {
-  return listen<string>(`step:${streamId}`, (e) => cb(e.payload));
+export function onMetricsEnd(streamId: string, cb: (end: StreamEnd) => void): Promise<UnlistenFn> {
+  return listen<StreamEnd>(`metrics:${streamId}:end`, (e) => cb(e.payload));
 }
 
-export async function onStepDone(
-  streamId: string,
-  cb: (result: DeployDone) => void,
-): Promise<UnlistenFn> {
+export function onStepLine(streamId: string, cb: (line: string) => void): Promise<UnlistenFn> {
+  return lineListener(`step:${streamId}`, cb);
+}
+
+export function onStepDone(streamId: string, cb: (result: DeployDone) => void): Promise<UnlistenFn> {
   return listen<DeployDone>(`step:${streamId}:done`, (e) => cb(e.payload));
+}
+
+/// ---------------------------------------------------------------------------
+/// Listen-before-start. Output that is emitted before the frontend listens is
+/// lost, so the frontend picks the stream id, registers every listener (and
+/// waits for each registration to complete), and only then invokes the command
+/// with that id. If registration or the command fails, nothing is left behind.
+/// ---------------------------------------------------------------------------
+
+export interface OpenedStream {
+  id: string;
+  /// Detach every listener registered for this stream. Safe to call twice.
+  unlisten: () => void;
+}
+
+export async function openStream(
+  register: (id: string) => Promise<UnlistenFn>[],
+  start: (id: string) => Promise<unknown>,
+  id: string = crypto.randomUUID(),
+): Promise<OpenedStream> {
+  const settled = await Promise.allSettled(register(id));
+  const fns: UnlistenFn[] = [];
+  let failure: unknown = null;
+  let failed = false;
+  for (const r of settled) {
+    if (r.status === "fulfilled") fns.push(r.value);
+    else { failed = true; failure = r.reason; }
+  }
+  const unlisten = () => {
+    for (const fn of fns.splice(0)) { try { fn(); } catch {} }
+  };
+  if (failed) { unlisten(); throw failure; }
+  try {
+    await start(id);
+  } catch (e) {
+    unlisten();
+    throw e;
+  }
+  return { id, unlisten };
 }

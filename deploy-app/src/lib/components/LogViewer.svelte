@@ -1,6 +1,9 @@
 <script lang="ts">
-  import { api, onLogLine } from "../api";
-  import type { UnlistenFn } from "@tauri-apps/api/event";
+  import { api, openStream, onLogLine, onLogEnd, type OpenedStream } from "../api";
+  import { explainError } from "../errors";
+  import { pushCapped } from "../lines";
+  import type { StreamEnd } from "../types";
+  import Button from "./ui/Button.svelte";
 
   interface Props {
     projectPath: string;
@@ -16,9 +19,17 @@
   let paused = $state(false);
   let wrap = $state(false);
   let filter = $state("");
-  let streamId: string | null = null;
-  let unlisten: UnlistenFn | null = null;
+  /// Set when the backend says the stream is over (`logs:<id>:end`).
+  let ended = $state<StreamEnd | null>(null);
+  let startError = $state<string | null>(null);
+  /// Lines that arrived while paused — shown again on resume instead of dropped.
+  let pending: string[] = [];
+  let pendingCount = $state(0);
+  let stream: OpenedStream | null = null;
   let viewport: HTMLDivElement | null = null;
+  /// Only follow new output while the user is already at the bottom, so
+  /// scrolling up to read isn't fought by every incoming line.
+  let followTail = true;
   /// Monotonic token — any async callback tied to an older session is ignored.
   let epoch = 0;
 
@@ -42,27 +53,69 @@
     return lines.filter(l => l.toLowerCase().includes(q));
   });
 
+  function onScroll() {
+    if (!viewport) return;
+    followTail = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 24;
+  }
+
+  function scrollToEnd() {
+    queueMicrotask(() => { if (followTail) viewport?.scrollTo({ top: viewport.scrollHeight }); });
+  }
+
+  function ingest(line: string) {
+    if (connecting) connecting = false;
+    if (paused) {
+      pushCapped(pending, [line], MAX_LINES);
+      pendingCount = pending.length;
+      return;
+    }
+    pushCapped(lines, [line], MAX_LINES);
+    scrollToEnd();
+  }
+
+  function togglePause() {
+    paused = !paused;
+    if (!paused && pending.length > 0) {
+      pushCapped(lines, pending, MAX_LINES);
+      pending = [];
+      pendingCount = 0;
+      scrollToEnd();
+    }
+  }
+
   async function start() {
     await stop();
     const myEpoch = ++epoch;
     lines = [];
+    pending = [];
+    pendingCount = 0;
+    ended = null;
+    startError = null;
+    followTail = true;
     connecting = true;
     try {
-      const id = await api.startLogStream(projectPath, env, service);
-      if (myEpoch !== epoch) { try { await api.stopLogStream(id); } catch {} return; }
-      streamId = id;
-      unlisten = await onLogLine(id, (line) => {
-        if (myEpoch !== epoch || paused) return;
-        if (connecting) connecting = false;
-        lines.push(line);
-        if (lines.length > MAX_LINES) lines.splice(0, lines.length - MAX_LINES);
-        queueMicrotask(() => viewport?.scrollTo({ top: viewport.scrollHeight }));
-      });
-      // Even with no output yet, mark connected after a moment so the user sees the pane settle.
+      const s = await openStream(
+        (id) => [
+          onLogLine(id, (line) => { if (myEpoch === epoch) ingest(line); }),
+          onLogEnd(id, (end) => {
+            if (myEpoch !== epoch) return;
+            ended = end;
+            connecting = false;
+          }),
+        ],
+        (id) => api.startLogStream(projectPath, env, service, id),
+      );
+      if (myEpoch !== epoch) {
+        s.unlisten();
+        try { await api.stopLogStream(s.id); } catch {}
+        return;
+      }
+      stream = s;
+      // Even with no output yet, settle the pane after a moment.
       setTimeout(() => { if (myEpoch === epoch) connecting = false; }, 1200);
     } catch (e) {
       if (myEpoch === epoch) {
-        lines = [`[error starting stream: ${e}]`];
+        startError = explainError(e).message;
         connecting = false;
       }
     }
@@ -70,8 +123,12 @@
 
   async function stop() {
     epoch++;
-    if (unlisten) { unlisten(); unlisten = null; }
-    if (streamId) { try { await api.stopLogStream(streamId); } catch {} streamId = null; }
+    const s = stream;
+    stream = null;
+    if (s) {
+      s.unlisten();
+      try { await api.stopLogStream(s.id); } catch {}
+    }
   }
 
   function clear() { lines = []; }
@@ -105,9 +162,9 @@
     >{wrap ? "no-wrap" : "wrap"}</button>
     <button
       class="text-[11px] h-6 px-2 rounded-md border border-border hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-      onclick={() => (paused = !paused)}
+      onclick={togglePause}
       aria-label={paused ? "Resume log stream" : "Pause log stream"}
-    >{paused ? "resume" : "pause"}</button>
+    >{paused ? (pendingCount > 0 ? `resume (${pendingCount} new)` : "resume") : "pause"}</button>
     <button
       class="text-[11px] h-6 px-2 rounded-md border border-border hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
       onclick={clear}
@@ -124,6 +181,7 @@
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
   <div
     bind:this={viewport}
+    onscroll={onScroll}
     class="flex-1 overflow-auto font-mono text-[11px] leading-[18px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-inset"
     tabindex="0"
     role="log"
@@ -139,9 +197,14 @@
           </div>
         {/each}
       </div>
+    {:else if startError}
+      <div class="px-3 py-4 text-xs font-sans space-y-2">
+        <div class="text-err">Couldn't start the log stream. {startError}</div>
+        <Button size="sm" variant="outline" onclick={start}>Try again</Button>
+      </div>
     {:else if shown.length === 0}
-      <div class="px-3 py-4 text-muted text-xs">
-        {filter ? "No lines match your filter." : "Waiting for log output…"}
+      <div class="px-3 py-4 text-muted text-xs font-sans">
+        {filter ? "No lines match your filter." : ended ? "No output was received." : "Waiting for log output…"}
       </div>
     {:else}
       {#each shown as line, i (i)}
@@ -155,4 +218,13 @@
       {/each}
     {/if}
   </div>
+  {#if ended}
+    <div class="flex items-center gap-3 px-3 py-1.5 border-t border-border bg-secondary/40 text-xs" role="status">
+      <span class={ended.ok ? "text-muted" : "text-warn"}>
+        {ended.ok ? "The log stream ended." : "The log stream stopped."}
+        {#if ended.message}<span class="text-muted"> {ended.message}</span>{/if}
+      </span>
+      <Button size="sm" variant="outline" class="ml-auto h-6 px-2" onclick={start}>Reconnect</Button>
+    </div>
+  {/if}
 </div>

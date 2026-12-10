@@ -5,12 +5,21 @@
  * Modals render state from here instead of holding it locally, so closing a
  * modal doesn't kill the stream — it just hides it. A running task keeps
  * accumulating lines and can be re-attached to its modal later.
+ *
+ * Streams are "listen first": the frontend picks the stream id, registers
+ * every listener, and only then asks the backend to start. Output emitted
+ * before a listener exists would otherwise be lost.
  */
 
-import { api, onDeployLine, onDeployDone, onDeployError, onHealthLine, onHealthDone, onStepLine, onStepDone } from "./api";
+import {
+  api, openStream, onDeployLine, onDeployDone, onDeployError,
+  onHealthLine, onHealthDone, onStepLine, onStepDone,
+} from "./api";
 import { toast } from "./toast.svelte";
-import type { UnlistenFn } from "@tauri-apps/api/event";
+import { confirmDialog } from "./confirm.svelte";
+import { pushCapped } from "./lines";
 import type { BishopError } from "./types";
+import type { UnlistenFn } from "@tauri-apps/api/event";
 
 export type TaskKind = "deploy" | "check" | "step";
 export type TaskStatus = "running" | "success" | "failed" | "cancelled";
@@ -34,13 +43,12 @@ export interface Task {
   finishedAt: number | null;
 }
 
-const MAX_LINES = 5000;
+type TaskSeed = Omit<
+  Task,
+  "id" | "streamId" | "status" | "exitCode" | "lines" | "bishopError" | "startedAt" | "finishedAt"
+>;
 
-interface Listeners {
-  line: UnlistenFn | null;
-  done: UnlistenFn | null;
-  error?: UnlistenFn | null;
-}
+const MAX_LINES = 5000;
 
 function createTasks() {
   const state = $state({
@@ -48,21 +56,20 @@ function createTasks() {
     activeId: null as string | null,
   });
 
-  const listeners = new Map<string, Listeners>();
+  /// task id -> detach function for every listener registered for its stream.
+  const listeners = new Map<string, () => void>();
   let seq = 0;
 
   function byId(id: string): Task | null {
     return state.items.find(t => t.id === id) ?? null;
   }
 
+  /// Append in place — copying the whole 5000-line array for every event made
+  /// long deploys quadratic.
   function pushLine(id: string, line: string) {
-    const i = state.items.findIndex(t => t.id === id);
-    if (i < 0) return;
-    const t = state.items[i];
-    const next = t.lines.length >= MAX_LINES
-      ? [...t.lines.slice(t.lines.length - MAX_LINES + 1), line]
-      : [...t.lines, line];
-    state.items[i] = { ...t, lines: next };
+    const t = state.items.find(x => x.id === id);
+    if (!t) return;
+    pushCapped(t.lines, [line], MAX_LINES);
   }
 
   function updateStatus(id: string, status: TaskStatus, code: number | null) {
@@ -79,21 +86,17 @@ function createTasks() {
   }
 
   function detach(id: string) {
-    const l = listeners.get(id);
-    if (!l) return;
-    try { l.line?.(); } catch {}
-    try { l.done?.(); } catch {}
-    try { l.error?.(); } catch {}
+    const un = listeners.get(id);
+    if (!un) return;
+    try { un(); } catch {}
     listeners.delete(id);
   }
 
-  function createTask(
-    partial: Omit<Task, "id" | "status" | "exitCode" | "lines" | "bishopError" | "startedAt" | "finishedAt">,
-  ): Task {
+  function createTask(seed: TaskSeed & { streamId: string }): Task {
     const id = `task-${++seq}`;
     const task: Task = {
       id,
-      ...partial,
+      ...seed,
       status: "running",
       exitCode: null,
       lines: [],
@@ -102,8 +105,13 @@ function createTasks() {
       finishedAt: null,
     };
     state.items = [...state.items, task];
-    state.activeId = id;
     return task;
+  }
+
+  function removeTask(id: string) {
+    detach(id);
+    state.items = state.items.filter(x => x.id !== id);
+    if (state.activeId === id) state.activeId = null;
   }
 
   function setBishopError(id: string, err: BishopError) {
@@ -112,19 +120,30 @@ function createTasks() {
     state.items[i] = { ...state.items[i], bishopError: err };
   }
 
-  async function attach(
-    id: string,
-    fns: {
-      onLine: () => Promise<UnlistenFn>;
-      onDone: () => Promise<UnlistenFn>;
-      onError?: () => Promise<UnlistenFn>;
-    },
-  ) {
-    const l: Listeners = { line: null, done: null, error: null };
-    listeners.set(id, l);
-    l.line = await fns.onLine();
-    l.done = await fns.onDone();
-    if (fns.onError) l.error = await fns.onError();
+  /// Create the task, register every listener, THEN start the backend stream
+  /// with our own id so no early output is lost. On failure the task is
+  /// removed and the error rethrown (e.g. "A deploy to staging is already
+  /// running.").
+  async function launch(
+    seed: TaskSeed,
+    register: (taskId: string, streamId: string) => Promise<UnlistenFn>[],
+    start: (streamId: string) => Promise<unknown>,
+  ): Promise<string> {
+    const streamId = crypto.randomUUID();
+    const task = createTask({ ...seed, streamId });
+    try {
+      const opened = await openStream(() => register(task.id, streamId), start, streamId);
+      listeners.set(task.id, opened.unlisten);
+      // The stream may already have finished while start() was resolving.
+      const t = byId(task.id);
+      if (!t || t.status !== "running") opened.unlisten();
+    } catch (e) {
+      removeTask(task.id);
+      throw e;
+    }
+    state.activeId = task.id;
+    toastOnFinish(task.id);
+    return task.id;
   }
 
   function toastOnFinish(id: string) {
@@ -159,75 +178,106 @@ function createTasks() {
     dismiss(id: string) {
       const t = byId(id);
       if (!t || t.status === "running") return;
-      detach(id);
-      state.items = state.items.filter(x => x.id !== id);
-      if (state.activeId === id) state.activeId = null;
+      removeTask(id);
     },
 
-    async cancel(id: string) {
+    /// True while a deploy for this exact (project, env) is running or starting.
+    isDeploying(projectPath: string, env: string): boolean {
+      return state.items.some(t =>
+        t.kind === "deploy" && t.status === "running" && t.projectPath === projectPath && t.env === env);
+    },
+
+    /// The running deploy for (project, env), if any — so callers can reopen it.
+    runningDeploy(projectPath: string, env: string): Task | null {
+      return state.items.find(t =>
+        t.kind === "deploy" && t.status === "running" && t.projectPath === projectPath && t.env === env) ?? null;
+    },
+
+    /// Ask first, then stop. Detaches the listeners so a late event from the
+    /// dying process can't flip the status back.
+    async cancel(id: string): Promise<boolean> {
       const t = byId(id);
-      if (!t || t.status !== "running") return;
+      if (!t || t.status !== "running") return false;
+      const ok = await confirmDialog.ask({
+        title: `Stop "${t.title}"?`,
+        message: t.kind === "deploy"
+          ? "Stopping a deploy partway can leave the server half-updated. You can run the deploy again afterwards."
+          : t.kind === "step"
+            ? "Stopping a setup step partway can leave the server half-configured. It's safe to run it again."
+            : "The check will stop and report nothing.",
+        confirmLabel: "Stop it",
+        cancelLabel: "Keep running",
+        destructive: true,
+      });
+      if (!ok) return false;
+      const cur = byId(id);
+      if (!cur || cur.status !== "running") return false; // finished while the dialog was open
       try {
-        if (t.kind === "deploy") await api.cancelDeploy(t.streamId);
-        else if (t.kind === "check") await api.cancelHealthCheck(t.streamId);
-        else if (t.kind === "step") await api.cancelCliStep(t.streamId);
+        if (cur.kind === "deploy") await api.cancelDeploy(cur.streamId);
+        else if (cur.kind === "check") await api.cancelHealthCheck(cur.streamId);
+        else if (cur.kind === "step") await api.cancelCliStep(cur.streamId);
       } catch {}
+      detach(id);
       updateStatus(id, "cancelled", null);
+      return true;
     },
 
     async startDeploy(projectPath: string, env: string): Promise<string> {
-      const streamId = await api.startDeploy(projectPath, env);
-      const task = createTask({
-        streamId, kind: "deploy",
-        title: `Deploy — ${env}`,
-        commandLine: `./deploy ${env}`,
-        projectPath, env,
-      });
-      attach(task.id, {
-        onLine: () => onDeployLine(streamId, (l) => pushLine(task.id, l)),
-        onDone: () => onDeployDone(streamId, (r) => finishTask(task.id, r)),
-        onError: () => onDeployError(streamId, (err) => setBishopError(task.id, err)),
-      });
-      toastOnFinish(task.id);
-      return task.id;
+      if (self.isDeploying(projectPath, env)) {
+        throw new Error(`A deploy to ${env} is already running.`);
+      }
+      return launch(
+        {
+          kind: "deploy",
+          title: `Deploy — ${env}`,
+          commandLine: `./deploy ${env}`,
+          projectPath, env,
+        },
+        (taskId, streamId) => [
+          onDeployLine(streamId, (l) => pushLine(taskId, l)),
+          onDeployDone(streamId, (r) => finishTask(taskId, r)),
+          onDeployError(streamId, (err) => setBishopError(taskId, err)),
+        ],
+        (streamId) => api.startDeploy(projectPath, env, streamId),
+      );
     },
 
     async startHealthCheck(projectPath: string, env: string): Promise<string> {
-      const streamId = await api.startHealthCheck(projectPath, env);
-      const task = createTask({
-        streamId, kind: "check",
-        title: `Health check — ${env}`,
-        commandLine: `./deploy check ${env}`,
-        projectPath, env,
-      });
-      attach(task.id, {
-        onLine: () => onHealthLine(streamId, (l) => pushLine(task.id, l)),
-        onDone: () => onHealthDone(streamId, (r) => finishTask(task.id, r)),
-      });
-      toastOnFinish(task.id);
-      return task.id;
+      return launch(
+        {
+          kind: "check",
+          title: `Health check — ${env}`,
+          commandLine: `./deploy check ${env}`,
+          projectPath, env,
+        },
+        (taskId, streamId) => [
+          onHealthLine(streamId, (l) => pushLine(taskId, l)),
+          onHealthDone(streamId, (r) => finishTask(taskId, r)),
+        ],
+        (streamId) => api.startHealthCheck(projectPath, env, streamId),
+      );
     },
 
     async startCliStep(
       projectPath: string,
       subcommand: string,
       env: string,
-      opts?: { title?: string; description?: string },
+      opts?: { title?: string; description?: string; acmeEmail?: string | null },
     ): Promise<string> {
-      const streamId = await api.startCliStep(projectPath, subcommand, env);
-      const task = createTask({
-        streamId, kind: "step",
-        title: opts?.title ?? `${subcommand} — ${env}`,
-        commandLine: `./deploy ${subcommand} ${env}`,
-        description: opts?.description,
-        projectPath, env,
-      });
-      attach(task.id, {
-        onLine: () => onStepLine(streamId, (l) => pushLine(task.id, l)),
-        onDone: () => onStepDone(streamId, (r) => finishTask(task.id, r)),
-      });
-      toastOnFinish(task.id);
-      return task.id;
+      return launch(
+        {
+          kind: "step",
+          title: opts?.title ?? `${subcommand} — ${env}`,
+          commandLine: `./deploy ${subcommand} ${env}`,
+          description: opts?.description,
+          projectPath, env,
+        },
+        (taskId, streamId) => [
+          onStepLine(streamId, (l) => pushLine(taskId, l)),
+          onStepDone(streamId, (r) => finishTask(taskId, r)),
+        ],
+        (streamId) => api.startCliStep(projectPath, subcommand, env, streamId, opts?.acmeEmail ?? null),
+      );
     },
   };
 
