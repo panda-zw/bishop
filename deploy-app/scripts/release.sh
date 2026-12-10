@@ -99,9 +99,10 @@ if n != 1:
     raise SystemExit("couldn't locate [package] version in Cargo.toml")
 p.write_text(t2)
 PY
-# Cargo.lock — cargo refreshes it on next build; do a quick metadata touch so
-# the commit includes the lockfile update in the same commit.
-(cd src-tauri && cargo generate-lockfile >/dev/null 2>&1 || cargo metadata --format-version 1 >/dev/null)
+# Cargo.lock: record the new version of Bishop's own package only, so the
+# commit includes it. (`cargo generate-lockfile` re-resolves every dependency,
+# which silently upgraded Tauri past the npm packages and broke the build.)
+(cd src-tauri && cargo update --workspace --quiet)
 
 # -------- build helper --------
 # Building with `--bundles app,dmg` produces both the user-facing DMG and
