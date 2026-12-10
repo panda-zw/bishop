@@ -204,10 +204,14 @@ pub async fn restart_service(project_path: String, env: String, service: String)
     let prefix = format!("{}-", environment.app_name);
     let service = service.strip_prefix(&prefix).unwrap_or(&service).to_string();
 
+    // `.env` is NOT sourced: it's data, and sourcing it ran any `$()` or
+    // backtick in a value as a shell command on the server. Compose reads the
+    // project's `.env` itself for interpolation, and services get it through
+    // their `env_file`.
     let svc = shell_quote(&service);
     let app_dir = &environment.app_dir;
     let cmd = format!(
-        "cd {dir} && set -a && source .env && set +a && docker compose -f docker-compose.prod.yml restart {svc}",
+        "cd {dir} && docker compose -f docker-compose.prod.yml restart -- {svc}",
         dir = shell_quote(app_dir),
         svc = svc,
     );
