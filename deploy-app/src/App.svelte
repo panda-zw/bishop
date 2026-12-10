@@ -5,8 +5,7 @@
   import { monitor } from "./lib/monitor.svelte";
   import CommandPalette from "./lib/components/CommandPalette.svelte";
   import SettingsModal from "./lib/components/SettingsModal.svelte";
-  import InitWizard from "./lib/components/InitWizard.svelte";
-  import OnboardingWizard from "./lib/components/OnboardingWizard.svelte";
+  import SetupWizard from "./lib/components/SetupWizard.svelte";
   import Toaster from "./lib/components/Toaster.svelte";
   import ConfirmDialog from "./lib/components/ConfirmDialog.svelte";
   import PromptDialog from "./lib/components/PromptDialog.svelte";
@@ -37,9 +36,13 @@
   function onboardingDismissed(): boolean {
     try { return localStorage.getItem(ONBOARDING_KEY) === "1"; } catch { return false; }
   }
-  function closeOnboarding() {
-    try { localStorage.setItem(ONBOARDING_KEY, "1"); } catch {}
-    dashActions.showOnboarding = false;
+  function closeSetup() {
+    // Closing the welcome tour (however far it got) means "don't show it on
+    // launch again"; it's still in the palette.
+    if (dashActions.setup?.intro) {
+      try { localStorage.setItem(ONBOARDING_KEY, "1"); } catch {}
+    }
+    dashActions.closeSetup();
   }
 
   /// Background polling is pointless while the window is hidden or the
@@ -69,7 +72,7 @@
         if (first) app.selectProject(first);
         // First-run: no projects configured and the tour wasn't dismissed → open
         // onboarding. "Skip for now" is remembered; reopen from the palette.
-        if (app.projects.length === 0 && !onboardingDismissed()) dashActions.showOnboarding = true;
+        if (app.projects.length === 0 && !onboardingDismissed()) dashActions.openSetup({ intro: true });
       } else {
         toast.error("Couldn't read your projects", app.loadError ?? undefined);
       }
@@ -217,8 +220,8 @@
     out.push(
       { id: "monitor", label: "Monitoring: all apps and servers", hint: "⌘0", group: "app", run: () => app.openMonitor() },
       { id: "settings", label: "Settings", group: "app", run: () => dashActions.openSettings() },
-      { id: "init", label: "Set up a project", group: "app", run: () => dashActions.openInit() },
-      { id: "onboarding", label: "Take the guided tour", group: "app", run: () => { dashActions.showOnboarding = true; } },
+      { id: "init", label: "Set up a project", group: "app", run: () => dashActions.openSetup() },
+      { id: "onboarding", label: "Take the guided tour", group: "app", run: () => dashActions.openSetup({ intro: true }) },
     );
 
     // Local terminal actions — always first in the terminals group.
@@ -302,10 +305,8 @@
   <SettingsModal onClose={() => (dashActions.showSettings = false)} />
 {/if}
 
-{#if dashActions.showInit}
-  <InitWizard onClose={() => (dashActions.showInit = false)} />
-{/if}
-
-{#if dashActions.showOnboarding}
-  <OnboardingWizard onClose={closeOnboarding} />
+{#if dashActions.setup}
+  {#key dashActions.setup}
+    <SetupWizard intro={dashActions.setup.intro} path={dashActions.setup.path} onClose={closeSetup} />
+  {/key}
 {/if}

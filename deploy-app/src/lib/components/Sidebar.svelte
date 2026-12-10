@@ -151,7 +151,7 @@
       >+</button>
       <button
         class="w-8 h-8 inline-flex items-center justify-center rounded-md text-muted hover:text-foreground hover:bg-secondary/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-        onclick={() => dashActions.openInit()}
+        onclick={() => dashActions.openSetup()}
         title="Set up a project"
         aria-label="Set up a project"
       >
@@ -403,7 +403,7 @@
     <Button variant="outline" size="sm" class="w-full justify-start" onclick={addProject}>
       <span class="text-muted" aria-hidden="true">+</span> Open project folder
     </Button>
-    <Button variant="outline" size="sm" class="w-full justify-start" onclick={() => dashActions.openInit()}>
+    <Button variant="outline" size="sm" class="w-full justify-start" onclick={() => dashActions.openSetup()}>
       Set up a project
     </Button>
     <div class="border-t border-border/60 pt-1 mt-1">

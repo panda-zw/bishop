@@ -242,16 +242,15 @@ function createDashActions() {
     /// "<project>\n<env>" keys whose saved app settings aren't live until a restart.
     needsRestart: {} as Record<string, number>,
     showSettings: false,
-    showInit: false,
-    showOnboarding: false,
+    /// The setup wizard, when open: whether to start with the welcome page
+    /// (first run, or the tour), and the project folder to add an environment to.
+    setup: null as { intro: boolean; path: string | null } | null,
     showEditRemote: false,
     showScaffold: false,
     scaffoldInitialTab: "compose" as
       | "compose" | "dockerfile" | "dockerignore"
       | "sharedCompose" | "sharedTraefik" | "sharedInitDb",
     restarting: false,
-    /// Folder the Setup wizard should start with (e.g. a project with no environments).
-    initPath: null as string | null,
     /// A deploy was interrupted to create deployment files; resume it once they're saved.
     resumeDeploy: false,
     scaffoldSaved: false,
@@ -287,11 +286,13 @@ function createDashActions() {
     get showSettings() { return state.showSettings; },
     set showSettings(v: boolean) { state.showSettings = v; },
 
-    get showInit() { return state.showInit; },
-    set showInit(v: boolean) { state.showInit = v; },
-
-    get showOnboarding() { return state.showOnboarding; },
-    set showOnboarding(v: boolean) { state.showOnboarding = v; },
+    get setup() { return state.setup; },
+    /// Open the setup wizard. intro: start with the welcome page. path: add an
+    /// environment to this existing project (its folder is already chosen).
+    openSetup(opts: { intro?: boolean; path?: string } = {}) {
+      state.setup = { intro: opts.intro ?? false, path: opts.path ?? null };
+    },
+    closeSetup() { state.setup = null; },
 
     get showEditRemote() { return state.showEditRemote; },
     set showEditRemote(v: boolean) { state.showEditRemote = v; },
@@ -309,8 +310,6 @@ function createDashActions() {
     },
 
     get restarting() { return state.restarting; },
-
-    get initPath() { return state.initPath; },
 
     get resumeDeploy() { return state.resumeDeploy; },
     set resumeDeploy(v: boolean) { state.resumeDeploy = v; },
@@ -425,7 +424,6 @@ function createDashActions() {
     },
 
     openSettings() { state.showSettings = true; },
-    openInit(path?: string) { state.initPath = path ?? null; state.showInit = true; },
 
     async runCheck() {
       if (!app.activeProject || !app.activeEnv) return;

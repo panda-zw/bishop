@@ -264,14 +264,14 @@
         </div>
         <div class="flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-2">
           {#if firstTime}
-            <Button size="md" onclick={() => (dashActions.showOnboarding = true)}>
+            <Button size="md" onclick={() => dashActions.openSetup({ intro: true })}>
               Take the tour
             </Button>
-            <Button size="md" variant="outline" onclick={() => dashActions.openInit()}>
+            <Button size="md" variant="outline" onclick={() => dashActions.openSetup()}>
               Set up my own project
             </Button>
           {:else}
-            <Button size="md" onclick={() => dashActions.openInit()}>Set up another project</Button>
+            <Button size="md" onclick={() => dashActions.openSetup()}>Set up another project</Button>
             <Button size="md" variant="outline" onclick={() => dashActions.openSettings()}>Open settings</Button>
           {/if}
         </div>
@@ -320,7 +320,7 @@
         </p>
       </div>
       <div class="flex justify-center gap-2">
-        <Button size="md" onclick={() => dashActions.openInit(app.activeProject!.path)}>Add an environment</Button>
+        <Button size="md" onclick={() => dashActions.openSetup({ path: app.activeProject!.path })}>Add an environment</Button>
       </div>
     </div>
   </div>
