@@ -777,9 +777,10 @@ cmd_init() {
   # Test SSH
   echo ""
   info "Testing SSH connection to ${SSH_USER}@${SSH_HOST}..."
-  if ssh -q -o ConnectTimeout=5 -o BatchMode=yes "${SSH_USER}@${SSH_HOST}" "echo ok" > /dev/null 2>&1; then
+  if ssh_ok; then
     info "SSH connection successful"
   else
+    [ -n "$SSH_ERROR" ] && printf '%s\n' "$SSH_ERROR" | sed 's/^/  ssh: /'
     warn "SSH connection failed. Make sure your key is set up."
     if ! confirm "Continue anyway?"; then
       exit 1
@@ -907,7 +908,7 @@ cmd_init() {
   echo ""
 
   # Check if server is already set up
-  SHARED_EXISTS=$(ssh -q -o ConnectTimeout=5 "${SSH_USER}@${SSH_HOST}" "[ -f /opt/shared/.env ] && echo 'exists' || echo 'missing'" 2>/dev/null || echo "unreachable")
+  SHARED_EXISTS=$(ssh "${SSH_OPTS[@]}" -o ConnectTimeout=5 "${SSH_USER}@${SSH_HOST}" "[ -f /opt/shared/.env ] && echo 'exists' || echo 'missing'" 2>/dev/null || echo "unreachable")
 
   if [ "$SHARED_EXISTS" = "exists" ]; then
     info "Shared infrastructure already exists on server"
@@ -979,7 +980,7 @@ cmd_setup_server_with_acme() {
     "$setup_tmp"|""|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789]*)
       error "Unexpected temporary folder on the server: ${setup_tmp}" ;;
   esac
-  scp -q -r "${DEPLOY_DIR}/shared" "${SSH_USER}@${SSH_HOST}:${setup_tmp}/shared"
+  rscp -r "${DEPLOY_DIR}/shared" "${SSH_USER}@${SSH_HOST}:${setup_tmp}/shared"
 
   remote ACME_EMAIL="$acme_email" SETUP_TMP="$setup_tmp" bash <<'REMOTE_SCRIPT'
 set -euo pipefail
@@ -1431,15 +1432,13 @@ cmd_setup_app() {
   echo ""
   info "Deploying to server..."
 
-  # Write .env to a temp file and scp it (avoids nested heredoc issues)
-  local tmp_env=$(mktemp)
-  echo "$ENV_CONTENT" > "$tmp_env"
-
-  # Create directories and upload .env
+  # Create directories and upload .env. It goes over ssh's stdin straight
+  # into a file created 0600 (umask), so no local temp copy of the secrets is
+  # left behind if the run is interrupted, and it's never world-readable.
   remote "mkdir -p ${APP_DIR} ${DATA_DIR}"
-  scp -q "$tmp_env" "${SSH_USER}@${SSH_HOST}:${APP_DIR}/.env"
-  remote "chmod 600 ${APP_DIR}/.env"
-  rm -f "$tmp_env"
+  printf '%s\n' "$ENV_CONTENT" \
+    | remote "umask 077 && cat > ${APP_DIR}/.env && chmod 600 ${APP_DIR}/.env" \
+    || error "Uploading ${APP_DIR}/.env failed."
 
   # Create database
   info "Creating database..."
@@ -1471,7 +1470,7 @@ ${app_name_upper}_DB_NAME=${db_name}'"
 
   if [ -f "${DEPLOY_DIR}/docker-compose.prod.yml" ]; then
     info "Copying docker-compose.prod.yml..."
-    scp -q "${DEPLOY_DIR}/docker-compose.prod.yml" "${SSH_USER}@${SSH_HOST}:${APP_DIR}/docker-compose.prod.yml"
+    rscp "${DEPLOY_DIR}/docker-compose.prod.yml" "${SSH_USER}@${SSH_HOST}:${APP_DIR}/docker-compose.prod.yml"
   fi
 
   echo ""
@@ -1550,7 +1549,7 @@ cmd_deploy() {
 
   # --- Sync deployment files ---
   info "Syncing deployment files..."
-  scp -q "${DEPLOY_DIR}/docker-compose.prod.yml" "${SSH_USER}@${SSH_HOST}:${APP_DIR}/docker-compose.prod.yml"
+  rscp "${DEPLOY_DIR}/docker-compose.prod.yml" "${SSH_USER}@${SSH_HOST}:${APP_DIR}/docker-compose.prod.yml"
   # The shared stack (Traefik, Postgres, Redis) belongs to the server, not to
   # this project: setup-server installs it, and other projects on the same
   # server rely on it. Only fill in files that are missing, so one project's
@@ -1559,7 +1558,7 @@ cmd_deploy() {
   for f in docker-compose.yml traefik/traefik.yml; do
     if [ -f "${DEPLOY_DIR}/shared/${f}" ] && [ "$(remote "[ -f /opt/shared/${f} ] && echo yes || echo no")" = "no" ]; then
       remote "mkdir -p /opt/shared/traefik"
-      scp -q "${DEPLOY_DIR}/shared/${f}" "${SSH_USER}@${SSH_HOST}:/opt/shared/${f}"
+      rscp "${DEPLOY_DIR}/shared/${f}" "${SSH_USER}@${SSH_HOST}:/opt/shared/${f}"
     fi
   done
 
@@ -1572,6 +1571,7 @@ cmd_deploy() {
   validate_and_fix_env() {
     local env_path="$1"
     local env_label="$2"
+    local fix_hint="$3"
     local problems check_script
     read -r -d '' check_script <<'CHECK_ENV' || true
 [ -f "$F" ] || exit 0
@@ -1609,7 +1609,7 @@ CHECK_ENV
       fi
 
       echo ""
-      error_no_exit "${env_label} has lines docker compose can't read (${env_path}):"
+      warn "${env_label} has lines docker compose can't read (${env_path}):"
       local n why text
       while IFS=$'\t' read -r n why text; do
         echo "    line ${n}: ${why}  (${text})"
@@ -1620,7 +1620,7 @@ CHECK_ENV
       # Without a terminal nobody can fix it now. docker compose gives the
       # final word, so carry on rather than guess.
       if [ ! -t 0 ]; then
-        warn "Continuing anyway. Fix it with: ./deploy env ${ENV_NAME} edit"
+        warn "Continuing anyway. Fix it with: ${fix_hint}"
         break
       fi
 
@@ -1646,16 +1646,16 @@ CHECK_ENV
     done
   }
 
-  # Helper that prints error without exiting
-  error_no_exit() { echo -e "${RED}[ERROR]${NC} $1"; }
-
-  validate_and_fix_env "/opt/shared/.env" "Shared .env"
-  validate_and_fix_env "${APP_DIR}/.env" "App .env (${APP_NAME})"
+  validate_and_fix_env "/opt/shared/.env" "Shared .env" "./deploy ssh ${ENV_NAME}, then edit /opt/shared/.env"
+  validate_and_fix_env "${APP_DIR}/.env" "App .env (${APP_NAME})" "./deploy env ${ENV_NAME} edit"
 
   # --- Ensure server can pull from GHCR ---
   local ghcr_check
-  ghcr_check=$(remote "cat ~/.docker/config.json 2>/dev/null | grep ghcr.io" || true)
-  if [ -z "$ghcr_check" ]; then
+  # Logged in when docker's config mentions ghcr.io (in auths or
+  # credHelpers). Otherwise ask the registry: this also succeeds when the
+  # credentials live in a credsStore, or when the image is public.
+  ghcr_check=$(remote "if grep -qs 'ghcr\\.io' ~/.docker/config.json; then echo ok; elif docker manifest inspect $(printf '%q' "$full_image") >/dev/null 2>&1; then echo ok; fi" || true)
+  if [ "$ghcr_check" != "ok" ]; then
     warn "Server is not logged in to GHCR."
     echo ""
     local gh_user
@@ -1851,7 +1851,7 @@ cmd_setup_github() {
       servers_done="${servers_done}${server_key};"
 
       info "Logging in on ${server_key}..."
-      if printf '%s\n' "$gh_token" | ssh -q -o ConnectTimeout=5 "${server_key}" \
+      if printf '%s\n' "$gh_token" | ssh "${SSH_OPTS[@]}" -o ConnectTimeout=5 "${server_key}" \
         "docker login ghcr.io -u $(printf '%q' "$gh_user") --password-stdin" 2>/dev/null; then
         info "  ${server_key} — success"
       else
@@ -1945,10 +1945,11 @@ cmd_check() {
   # 1. SSH connectivity
   # -------------------------------------------------------------------------
   echo -e "${BOLD}Server${NC}"
-  if ssh -q -o ConnectTimeout=5 "${SSH_USER}@${SSH_HOST}" "echo ok" > /dev/null 2>&1; then
+  if ssh_ok; then
     check_pass "SSH connection to ${SSH_USER}@${SSH_HOST}"
   else
     check_fail "SSH connection to ${SSH_USER}@${SSH_HOST}"
+    [ -n "$SSH_ERROR" ] && printf '%s\n' "$SSH_ERROR" | sed 's/^/    ssh: /'
     error "Cannot reach server — remaining checks require SSH"
   fi
 

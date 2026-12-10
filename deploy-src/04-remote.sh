@@ -173,11 +173,38 @@ ssh_host_ipv4() {
 # SSH helpers
 # ---------------------------------------------------------------------------
 
+# Options for every non-interactive ssh/scp:
+# - BatchMode: fail instead of waiting for a password or passphrase nobody
+#   can type (Bishop runs this with no terminal).
+# - accept-new: trust a server's key the first time, but still refuse a key
+#   that changed.
+# - LogLevel=ERROR instead of -q: hides banners and "Permanently added"
+#   notices but keeps real errors such as "Permission denied (publickey)".
+SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR)
+
 remote() {
-  ssh -q -o ConnectTimeout=10 "${SSH_USER}@${SSH_HOST}" "$@"
+  ssh "${SSH_OPTS[@]}" -o ConnectTimeout=10 "${SSH_USER}@${SSH_HOST}" "$@"
 }
 
+# scp with the same options (-q only hides the progress meter).
+rscp() {
+  scp -q "${SSH_OPTS[@]}" "$@"
+}
+
+# Can we log in? Prints ssh's own error when not, then stops.
+ssh_ok() {
+  local err
+  if err=$(ssh "${SSH_OPTS[@]}" -o ConnectTimeout=5 "${SSH_USER}@${SSH_HOST}" "echo ok" 2>&1 >/dev/null); then
+    return 0
+  fi
+  SSH_ERROR="$err"
+  return 1
+}
+
+SSH_ERROR=""
 remote_check() {
-  ssh -q -o ConnectTimeout=5 "${SSH_USER}@${SSH_HOST}" "echo ok" > /dev/null 2>&1 \
-    || error "Cannot SSH to ${SSH_USER}@${SSH_HOST}. Check your SSH key and server."
+  if ! ssh_ok; then
+    [ -n "$SSH_ERROR" ] && printf '%s\n' "$SSH_ERROR" | sed 's/^/  ssh: /'
+    error "Cannot SSH to ${SSH_USER}@${SSH_HOST}. Check your SSH key and server."
+  fi
 }
