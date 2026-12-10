@@ -1199,23 +1199,34 @@ cmd_setup_app() {
   echo -e "Press Enter to skip optional values"
   echo ""
 
+  # Template values that still need a real value.
+  is_placeholder() {
+    printf '%s' "$1" | grep -qiE 'CHANGE_ME|your-org|your-email|yourdomain|xxxxx|sk-ant|^sk-'
+  }
+
+  env_value_of() {
+    printf '%s\n' "$ENV_CONTENT" | grep "^${1}=" | head -1 | cut -d'=' -f2- || true
+  }
+
   prompt_and_apply() {
     local key="$1"
     local desc="$2"
     local current
-    current=$(echo "$ENV_CONTENT" | grep "^${key}=" | head -1 | cut -d'=' -f2-)
+    current=$(env_value_of "$key")
 
     # Already has a real value (not a placeholder) — skip
-    if [ -n "$current" ] && ! echo "$current" | grep -qiE 'CHANGE_ME|your-org|your-email|yourdomain|xxxxx|sk-ant|sk-'; then
+    if [ -n "$current" ] && ! is_placeholder "$current"; then
       return
     fi
 
-    # Check cache for previously entered value
-    local cached
-    cached=$(cache_get "$key")
-
     local value
-    value=$(prompt_default "$desc" "$cached")
+    value=$(env_override "$key")
+    if [ -z "$value" ]; then
+      # Check cache for previously entered value
+      local cached
+      cached=$(cache_get "$key")
+      value=$(prompt_default "$desc" "$cached")
+    fi
     if [ -n "$value" ]; then
       # Quote values with special shell characters
       if echo "$value" | grep -qE '[<>|&;()$ ]'; then
@@ -1247,8 +1258,8 @@ cmd_setup_app() {
 
       # Skip keys we already auto-filled
       local current_val
-      current_val=$(echo "$ENV_CONTENT" | grep "^${key}=" | head -1 | cut -d'=' -f2-)
-      if [ -n "$current_val" ] && ! echo "$current_val" | grep -qiE 'CHANGE_ME|your-org|your-email|yourdomain|xxxxx|sk-ant|sk-'; then
+      current_val=$(env_value_of "$key")
+      if [ -n "$current_val" ] && ! is_placeholder "$current_val"; then
         continue
       fi
 
@@ -1262,6 +1273,29 @@ cmd_setup_app() {
       prompt_and_apply "$key" "$key"
     fi
   done 3< "$env_example"
+
+  # Without a terminal nobody could answer the prompts above. Don't upload
+  # CHANGE_ME values the app would run with: list what's missing and stop.
+  if [ ! -t 0 ]; then
+    local unfilled="" k v
+    while IFS= read -r line; do
+      [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*) ]] || continue
+      k="${BASH_REMATCH[1]}"
+      v="${BASH_REMATCH[2]}"
+      if is_placeholder "$v"; then
+        unfilled="${unfilled} ${k}"
+      fi
+    done <<< "$ENV_CONTENT"
+    if [ -n "$unfilled" ]; then
+      local first="${unfilled# }"
+      first="${first%% *}"
+      echo -e "${RED}[ERROR]${NC} These .env values still have placeholders:${unfilled}"
+      echo "  Run ./deploy setup-app ${ENV_NAME} in a terminal to fill them in, or set them"
+      echo "  as DEPLOY_ENV_<KEY>=value environment variables (e.g. DEPLOY_ENV_${first}=...)."
+      echo "  Nothing was uploaded to the server."
+      exit 1
+    fi
+  fi
 
   echo ""
   info "Deploying to server..."
