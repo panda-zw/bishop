@@ -1,5 +1,8 @@
 import { mount } from "svelte";
 import App from "./App.svelte";
+// Bundled fonts (no network needed): Geist for text, Geist Mono for code-like text.
+import "@fontsource-variable/geist";
+import "@fontsource-variable/geist-mono";
 import "./app.css";
 
 // One-time: migrate legacy overlord-* localStorage keys to bishop-*.

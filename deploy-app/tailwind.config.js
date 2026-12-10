@@ -54,11 +54,12 @@ export default {
       },
       fontFamily: {
         sans: [
-          '"Google Sans Flex"', '"Google Sans"',
+          '"Geist Variable"', '"Geist"',
           "ui-sans-serif", "system-ui", "-apple-system", "BlinkMacSystemFont",
-          '"Segoe UI"', "Inter", "sans-serif",
+          '"Segoe UI"', "sans-serif",
         ],
         mono: [
+          '"Geist Mono Variable"', '"Geist Mono"',
           "ui-monospace", "SFMono-Regular", "Menlo", "Monaco", "Consolas",
           '"Liberation Mono"', '"Courier New"', "monospace",
         ],

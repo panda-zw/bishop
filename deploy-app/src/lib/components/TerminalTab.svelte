@@ -143,10 +143,18 @@
   const APP_KEYS = new Set(["k", "j", "b", "\\", "d", "r", "e", "t", "1", "2", "3", "4", "5", "6", "7", "8", "9"]);
 
   async function init() {
+    // xterm measures the cell size once, when it opens: load the mono font
+    // first or columns come out misaligned. Falls back after a short wait.
+    try {
+      await Promise.race([
+        document.fonts.load(`${terminals.fontSize}px 'Geist Mono Variable'`),
+        new Promise(r => setTimeout(r, 1500)),
+      ]);
+    } catch { /* system mono is fine */ }
     if (!container) return;
 
     term = new Terminal({
-      fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+      fontFamily: "'Geist Mono Variable', ui-monospace, SFMono-Regular, Menlo, monospace",
       fontSize: terminals.fontSize,
       theme: XTERM_THEMES[theme.current],
       cursorBlink: true,
