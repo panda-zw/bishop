@@ -23,6 +23,10 @@
   import Input from "./ui/Input.svelte";
   import Field from "./ui/Field.svelte";
   import ErrorBanner from "./ErrorBanner.svelte";
+  import { confirmDiscard } from "../confirm.svelte";
+  import { errText, rawError } from "../errors";
+  import { interceptLink } from "../external";
+  import { getSavedAcmeEmail, saveAcmeEmail, isValidEmail } from "../acme";
   import type { BishopError } from "../types";
 
   interface Props { onClose: () => void }
@@ -41,15 +45,27 @@
   // Step 3 — server + SSH test
   let sshUser = $state("root");
   let sshHost = $state("");
+  let sshPort = $state<number | null>(null);
+  let sshKey = $state("");
   let testing = $state(false);
   let testResult = $state<SshTestResult | null>(null);
   const sshOk = $derived(testResult?.ok === true);
+  const usesNonDefault = $derived(!!sshPort && sshPort !== 22 || !!sshKey.trim());
+
+  // A passed (or failed) test only describes the details it was run with.
+  $effect(() => {
+    sshUser; sshHost; sshPort; sshKey;
+    testResult = null;
+  });
 
   // Step 4 — configure
   let envName = $state("staging");
   let appName = $state("");
   let domain = $state("");
   let appPort = $state<number>(3000);
+  /* svelte-ignore state_referenced_locally */
+  let acmeEmail = $state(getSavedAcmeEmail());
+  const acmeEmailBad = $derived(acmeEmail.trim() !== "" && !isValidEmail(acmeEmail));
 
   // Step 5 — provision
   let creating = $state(false);
@@ -106,7 +122,7 @@
       if (!appName) appName = "bishop-starter";
       appPort = 3000;
     } catch (e) {
-      cloneError = String(e);
+      cloneError = rawError(e);
     } finally {
       cloning = false;
     }
@@ -118,9 +134,12 @@
     testing = true;
     testResult = null;
     try {
-      testResult = await api.testSsh(sshUser.trim(), sshHost.trim());
+      const result = await api.testSsh(
+        sshUser.trim(), sshHost.trim(), sshPort || null, sshKey.trim() || null,
+      );
+      testResult = result;
     } catch (e) {
-      testResult = { ok: false, message: null, error: null, raw: String(e) };
+      testResult = { ok: false, message: null, error: null, raw: rawError(e) };
     } finally {
       testing = false;
     }
@@ -151,17 +170,18 @@
         if (!hasLocal) await api.installDeployScript(projectPath);
       } catch (e) { console.warn("install_deploy_script:", e); }
 
-      app.projects = await api.listProjects();
+      await app.loadProjects();
       const picked = app.projects.find(p => p.path === proj.path);
-      if (picked) app.selectProject(picked);
+      // Select the environment just created, not whichever one is listed first.
+      if (picked) app.selectProject(picked, envName.trim());
       api.refreshTray().catch(() => {});
       projectCreated = true;
     } catch (e) {
       createError = {
         code: "INIT_PROJECT_FAILED",
-        message: "Failed to create project.",
-        hint: "Check that the folder is writable and the form values are valid.",
-        raw: String(e),
+        message: "Couldn't create the project.",
+        hint: "Check that the folder can be written to and that the details you entered are valid.",
+        raw: rawError(e),
       };
     } finally {
       creating = false;
@@ -169,22 +189,38 @@
   }
 
   async function runStep(sub: "setup-server" | "setup-app") {
+    if (sub === "setup-server" && acmeEmailBad) {
+      toast.warn("Check the email address", "Fix it or leave it blank, then run this step again.");
+      return;
+    }
     try {
-      const id = await tasks.startCliStep(projectPath, sub, envName, {
-        title: sub === "setup-server" ? `Set up server — ${envName}` : `Set up app — ${envName}`,
+      if (sub === "setup-server") saveAcmeEmail(acmeEmail);
+      const id = await tasks.startCliStep(projectPath, sub, envName.trim(), {
+        title: sub === "setup-server" ? `Prepare server — ${envName}` : `Prepare app — ${envName}`,
         description: sub === "setup-server"
-          ? `Installs Docker, Traefik, Postgres, Redis on ${sshUser}@${sshHost}.`
-          : `Bootstraps the app's config + .env on ${sshUser}@${sshHost}.`,
+          ? `Installing Docker, a web server (Traefik), Postgres and Redis on ${sshUser}@${sshHost}.`
+          : `Creating the app's folder and .env on ${sshUser}@${sshHost}.`,
+        acmeEmail: sub === "setup-server" ? (acmeEmail.trim() || null) : null,
       });
       if (sub === "setup-server") serverTaskId = id; else appTaskId = id;
     } catch (e) {
-      toast.error(`Failed to start ${sub}`, String(e));
+      toast.error(`Couldn't start the ${sub === "setup-server" ? "server" : "app"} setup`, errText(e));
     }
   }
 
   function deployNow() {
+    // Make sure the deploy targets the environment this wizard created.
+    const proj = app.projects.find(p => p.path === projectPath);
+    if (proj) app.selectProject(proj, envName.trim());
     onClose();
-    dashActions.deploy();
+    void dashActions.deploy();
+  }
+
+  /// Anything typed beyond the welcome screen would be lost on close.
+  const dirty = $derived(step > 1 && !projectCreated);
+  async function cancel() {
+    if (dirty && !(await confirmDiscard("what you've entered"))) return;
+    onClose();
   }
 
   // ---------- step guards ----------
@@ -219,7 +255,7 @@
   };
 </script>
 
-<Modal title={titles[step]} wide onClose={onClose}>
+<Modal title={titles[step]} wide onClose={onClose} {dirty}>
   <div class="px-5 py-4">
     <!-- Stepper -->
     <div class="flex items-center gap-1 mb-5" role="navigation" aria-label="Onboarding steps">
@@ -245,21 +281,22 @@
     {#if step === 1}
       <div class="space-y-4 text-sm leading-relaxed">
         <p>
-          Bishop deploys your apps to servers you own. You'll point it at a Linux VPS,
-          it'll install Docker, Traefik (with auto-TLS), shared Postgres and Redis, and
-          then it'll ship your app onto that stack in about 15 minutes.
+          Bishop puts your app on a server you own, so people can visit it on the internet.
+          You'll point it at a Linux server, it'll install what's needed (Docker, plus a web
+          server that handles HTTPS, and a database), and then publish your app. It takes about 15 minutes.
         </p>
         <div class="rounded-md border border-border bg-secondary/40 px-4 py-3 space-y-2">
           <div class="text-xs font-semibold uppercase tracking-wider text-muted">Before you start</div>
           <ul class="text-xs text-muted space-y-1.5 list-disc list-inside">
-            <li>A fresh Linux server (Ubuntu 22.04+ recommended) that you can SSH into as root.</li>
-            <li>Your app's source code checked out locally.</li>
-            <li>(Optional) a domain with its A record pointing at the server — for auto-TLS.</li>
+            <li>A fresh Linux server (Ubuntu 22.04 or newer works best) that you can log into as "root" over SSH.</li>
+            <li>Your app's code in a folder on this Mac.</li>
+            <li>Optional: a domain name (like myapp.com) whose DNS settings point at the server's address. It gives your app a secure https:// link.</li>
           </ul>
         </div>
         <p class="text-xs text-muted">
-          No server yet? Cheapest path: a $5/mo <a class="underline hover:text-foreground" href="https://hetzner.com/cloud" target="_blank" rel="noreferrer">Hetzner Cloud</a>
-          CX22, or a DigitalOcean droplet. Come back when you have SSH access.
+          No server yet? An inexpensive option is a small cloud server from
+          <a class="underline hover:text-foreground" href="https://hetzner.com/cloud" target="_blank" rel="noreferrer" onclick={interceptLink}>Hetzner Cloud</a>
+          or DigitalOcean (about $5 a month). Come back once you can log into it.
         </p>
       </div>
     {/if}
@@ -312,17 +349,30 @@
     {#if step === 3}
       <div class="space-y-4 text-sm">
         <p class="text-muted">
-          We'll run a quick SSH probe to confirm your key works before spending time on the
+          First we'll check that Bishop can log into your server, before spending time on the
           real setup.
         </p>
         <div class="grid grid-cols-2 gap-4">
-          <Field label="SSH user" hint="Usually root on a fresh VPS.">
+          <Field label="Login name" hint="Usually “root” on a brand-new server.">
             <Input bind:value={sshUser} />
           </Field>
-          <Field label="Server address" hint="IP or hostname.">
+          <Field label="Server address" hint="The server's IP address or domain name. You can also use a name from your SSH config.">
             <Input placeholder="203.0.113.10" bind:value={sshHost} />
           </Field>
         </div>
+        <details class="text-sm">
+          <summary class="cursor-pointer text-xs font-medium text-muted hover:text-foreground select-none rounded-sm px-1 py-0.5 -mx-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50">
+            My server uses a different port or a specific key file
+          </summary>
+          <div class="grid grid-cols-2 gap-4 mt-3">
+            <Field label="Port" optional hint="Servers normally use 22.">
+              <Input type="number" placeholder="22" bind:value={sshPort} />
+            </Field>
+            <Field label="Private key file" optional hint="Leave blank to use your usual keys (~/.ssh).">
+              <Input class="font-mono" placeholder="~/.ssh/id_ed25519" bind:value={sshKey} />
+            </Field>
+          </div>
+        </details>
         <div class="flex items-center gap-3">
           <Button
             size="sm"
@@ -339,12 +389,19 @@
             </span>
           {/if}
         </div>
+        {#if sshOk && usesNonDefault}
+          <div class="rounded-md border border-warn/40 bg-warn/5 px-4 py-3 text-xs text-muted leading-relaxed">
+            The test worked with that port or key, but deploys use your normal SSH settings. To make them work
+            for this server, add it to <span class="font-mono text-foreground">~/.ssh/config</span> with the same port and key,
+            then use that name as the server address.
+          </div>
+        {/if}
         {#if testResult && !testResult.ok}
           {#if testResult.error}
-            <ErrorBanner error={testResult.error} onAction={() => runSshTest()} />
+            <ErrorBanner error={testResult.error} onRetry={runSshTest} />
           {:else}
             <div class="rounded-md border border-err/40 bg-err/5 px-4 py-3 text-xs text-foreground">
-              <div class="font-medium mb-1">Connection failed</div>
+              <div class="font-medium mb-1">Couldn't connect</div>
               <pre class="font-mono text-muted whitespace-pre-wrap">{testResult.raw}</pre>
             </div>
           {/if}
@@ -359,18 +416,28 @@
           Name this deployment. You'll be able to add more environments (production, preview, etc.) later.
         </p>
         <div class="grid grid-cols-2 gap-4">
-          <Field label="Environment" hint="Short name used in server paths. Common: staging, production.">
+          <Field label="Environment" hint="A short label for this copy of your app, such as staging (for testing) or production (for real visitors).">
             <Input bind:value={envName} />
           </Field>
-          <Field label="App name on server" hint="Used for container names + /opt folder.">
+          <Field label="App name on server" hint="Used to name the app's folder and running pieces on the server.">
             <Input bind:value={appName} />
           </Field>
-          <Field label="App port" hint="Port your app listens on inside its container.">
+          <Field label="App port" hint="The port your app listens on. Most web apps use 3000 or 8000.">
             <Input type="number" bind:value={appPort} />
           </Field>
-          <Field label="Public domain" optional hint="Leave blank to deploy without TLS.">
+          <Field label="Public domain" optional hint="Leave blank to publish without a domain (no https).">
             <Input placeholder="staging.example.com" bind:value={domain} />
           </Field>
+          <div class="col-span-2">
+            <Field
+              label="Email for SSL certificate notices"
+              optional
+              hint="Let's Encrypt (the free service that provides https) uses it to warn you if a certificate is about to expire. Never shared."
+            >
+              <Input type="email" placeholder="you@example.com" bind:value={acmeEmail} aria-invalid={acmeEmailBad ? "true" : undefined} />
+            </Field>
+            {#if acmeEmailBad}<div class="text-[11px] text-err mt-1" role="alert">That doesn't look like an email address.</div>{/if}
+          </div>
         </div>
       </div>
     {/if}
@@ -380,15 +447,15 @@
       <div class="space-y-4 text-sm">
         {#if !projectCreated}
           <p class="text-muted">
-            Ready to go. Bishop will create <span class="font-mono text-foreground">.deploy/</span>
-            in your project folder, then install infrastructure and bootstrap the app on
-            <span class="font-mono text-foreground">{sshUser}@{sshHost}</span>.
+            Ready to go. Bishop will save its settings in a <span class="font-mono text-foreground">.deploy</span> folder
+            inside your project, then prepare <span class="font-mono text-foreground">{sshUser}@{sshHost}</span>
+            and set up your app on it.
           </p>
           {#if createError}
             <ErrorBanner error={createError} />
           {/if}
           <Button size="md" disabled={creating} onclick={createProject}>
-            {creating ? "Creating…" : "Create project and continue"}
+            {creating ? "Saving…" : "Save and continue"}
           </Button>
         {:else}
           <ol class="space-y-2">
@@ -400,8 +467,8 @@
                 {serverState === 'done' ? '✓' : serverState === 'failed' ? '!' : '1'}
               </span>
               <div class="flex-1">
-                <div class="font-medium">Set up the server</div>
-                <div class="text-xs text-muted mt-0.5">Docker + Traefik + Postgres + Redis. ~3–5 min.</div>
+                <div class="font-medium">Prepare the server</div>
+                <div class="text-xs text-muted mt-0.5">Installs Docker, a web server (Traefik), and shared database services (Postgres, Redis). About 3–5 minutes.</div>
               </div>
               <div class="flex items-center gap-2">
                 {#if serverState === 'running' && serverTaskId}
@@ -421,8 +488,8 @@
                 {appState === 'done' ? '✓' : appState === 'failed' ? '!' : '2'}
               </span>
               <div class="flex-1">
-                <div class="font-medium">Set up this app</div>
-                <div class="text-xs text-muted mt-0.5">Uploads .env + app-specific config.</div>
+                <div class="font-medium">Prepare your app on the server</div>
+                <div class="text-xs text-muted mt-0.5">Creates its folder and settings file (.env).</div>
               </div>
               <div class="flex items-center gap-2">
                 {#if appState === 'running' && appTaskId}
@@ -438,7 +505,7 @@
               <span class="w-6 h-6 shrink-0 rounded-full border border-border text-muted flex items-center justify-center text-[11px] font-semibold">3</span>
               <div class="flex-1">
                 <div class="font-medium">First deploy</div>
-                <div class="text-xs text-muted mt-0.5">Builds + ships your app. Do this any time.</div>
+                <div class="text-xs text-muted mt-0.5">Builds your app and publishes it. You can also do this later.</div>
               </div>
               <Button size="sm" disabled={serverState !== 'done' || appState !== 'done'} onclick={deployNow}>
                 Deploy
@@ -460,7 +527,7 @@
     {:else}
       <Button size="sm" variant="ghost" onclick={prev} disabled={creating}>Back</Button>
       {#if !projectCreated}
-        <Button size="sm" variant="outline" onclick={onClose}>Close</Button>
+        <Button size="sm" variant="outline" onclick={cancel}>Close</Button>
       {:else}
         <Button size="sm" variant="outline" onclick={onClose}>Close wizard</Button>
       {/if}

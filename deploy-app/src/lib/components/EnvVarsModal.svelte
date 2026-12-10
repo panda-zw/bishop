@@ -3,7 +3,9 @@
   import type { EnvLine } from "../types";
   import Modal from "./Modal.svelte";
   import { confirmDialog } from "../confirm.svelte";
+  import { promptDialog } from "../prompt.svelte";
   import { toast } from "../toast.svelte";
+  import { errText } from "../errors";
 
   interface Props {
     projectPath: string;
@@ -33,17 +35,21 @@
   }
 
   async function fillFromOp(target: "edit" | "new") {
-    const ref = window.prompt(
-      "Paste a 1Password secret reference.\n\n" +
-      "It looks like:  op://Vault/Item/field\n" +
-      "(get one by right-clicking a field in 1Password → Copy Secret Reference)"
-    );
+    const ref = await promptDialog.ask({
+      title: "Fill from 1Password",
+      message:
+        "Paste a 1Password secret reference. It looks like op://Vault/Item/field.\n" +
+        "To get one, right-click a field in 1Password and choose Copy Secret Reference.",
+      placeholder: "op://Vault/Item/field",
+      confirmLabel: "Fill value",
+      validate: (v) => (v.startsWith("op://") ? null : "A secret reference starts with op://"),
+    });
     if (!ref) return;
     try {
       const v = await api.opRead(ref.trim());
       if (target === "edit") editValue = v; else newValue = v;
     } catch (e) {
-      toast.error("1Password read failed", String(e));
+      toast.error("Couldn't read from 1Password", errText(e));
     }
   }
 
@@ -53,7 +59,7 @@
       entries = await api.getEnvVars(projectPath, env);
       error = null;
     } catch (e) {
-      error = String(e);
+      error = errText(e);
     } finally {
       loading = false;
     }
@@ -65,10 +71,20 @@
     revealed = next;
   }
 
-  function mask(value: string) {
-    if (value.length <= 4) return "••••";
-    return value.slice(0, 4) + "••••";
+  /// Secrets show as dots only — no characters, and a fixed length so the
+  /// real length isn't revealed either.
+  function mask(_value: string) {
+    return "••••••••";
   }
+
+  /// Unsaved work: an open edit with a changed value, or a half-filled new row.
+  const dirtyEdit = $derived.by(() => {
+    if (editing) {
+      const cur = entries.find(e => e.kind === "var" && e.key === editing);
+      if (cur && cur.kind === "var" && cur.value !== editValue) return true;
+    }
+    return adding && (newKey.trim() !== "" || newValue !== "");
+  });
 
   function startEdit(key: string, value: string) {
     editing = key;
@@ -84,7 +100,7 @@
       editing = null;
       await load();
     } catch (e) {
-      toast.error("Save failed", String(e));
+      toast.error("Couldn't save", errText(e));
     } finally {
       busy = false;
     }
@@ -104,7 +120,7 @@
       dirty = true;
       await load();
     } catch (e) {
-      toast.error("Delete failed", String(e));
+      toast.error("Couldn't delete", errText(e));
     } finally {
       busy = false;
     }
@@ -113,6 +129,15 @@
   async function addVar() {
     const key = newKey.trim().toUpperCase();
     if (!key) return;
+    if (entries.some(e => e.kind === "var" && e.key === key)) {
+      const ok = await confirmDialog.ask({
+        title: `${key} already exists`,
+        message: "Adding it again replaces its current value on the server.",
+        confirmLabel: "Replace value",
+        destructive: true,
+      });
+      if (!ok) return;
+    }
     busy = true;
     try {
       await api.setEnvVar(projectPath, env, key, newValue);
@@ -122,7 +147,7 @@
       adding = false;
       await load();
     } catch (e) {
-      toast.error("Add failed", String(e));
+      toast.error("Couldn't add the variable", errText(e));
     } finally {
       busy = false;
     }
@@ -131,10 +156,10 @@
   async function close() {
     if (dirty) {
       const ok = await confirmDialog.ask({
-        title: "Restart app to apply changes?",
-        message: "Env var changes only take effect after the container restarts.",
+        title: "Restart the app to apply your changes?",
+        message: "Setting changes only take effect after the app restarts. Visitors may see a brief interruption.",
         confirmLabel: "Restart now",
-        cancelLabel: "Skip",
+        cancelLabel: "Not now",
       });
       if (ok) {
         busy = true;
@@ -142,7 +167,7 @@
           await api.restartService(projectPath, env, "app");
           toast.success(`Restarted app on ${env}`);
         } catch (e) {
-          toast.error("Restart failed", String(e));
+          toast.error("Restart failed", errText(e));
         } finally {
           busy = false;
         }
@@ -154,7 +179,7 @@
   $effect(() => { load(); checkOp(); });
 </script>
 
-<Modal title="Env vars — {env}" wide onClose={close}>
+<Modal title="App settings (.env) — {env}" wide onClose={close} dirty={dirtyEdit}>
   <div class="p-4">
     {#if loading}
       <div class="text-sm text-muted">Loading…</div>
@@ -175,6 +200,7 @@
                 <input
                   class="flex-1 modal-sunken modal-sunken-border border rounded-md px-2 py-0.5 font-mono text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                   bind:value={editValue}
+                  aria-label="Value of {entry.key}"
                   disabled={busy}
                 />
                 {#if opAvailable}
@@ -191,7 +217,7 @@
                   disabled={busy}
                 >save</button>
                 <button
-                  class="text-muted hover:text-zinc-100 text-[11px]"
+                  class="text-muted hover:text-foreground text-[11px]"
                   onclick={() => (editing = null)}
                   disabled={busy}
                 >cancel</button>
@@ -201,18 +227,22 @@
                 </span>
                 {#if entry.is_secret}
                   <button
-                    class="text-muted hover:text-zinc-100 text-[11px] shrink-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 group-focus-within:opacity-100"
+                    class="text-muted hover:text-foreground text-[11px] shrink-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 group-focus-within:opacity-100"
                     onclick={() => toggle(entry.key)}
+                    aria-label="{revealed.has(entry.key) ? 'Hide' : 'Show'} the value of {entry.key}"
+                    aria-pressed={revealed.has(entry.key)}
                   >{revealed.has(entry.key) ? "hide" : "show"}</button>
                 {/if}
                 <button
-                  class="text-muted hover:text-zinc-100 text-[11px] shrink-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 group-focus-within:opacity-100"
+                  class="text-muted hover:text-foreground text-[11px] shrink-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 group-focus-within:opacity-100"
                   onclick={() => startEdit(entry.key, entry.value)}
+                  aria-label="Edit {entry.key}"
                 >edit</button>
                 <button
                   class="text-err hover:underline text-[11px] shrink-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 group-focus-within:opacity-100"
                   onclick={() => remove(entry.key)}
-                >del</button>
+                  aria-label="Delete {entry.key}"
+                >delete</button>
               {/if}
             </div>
           {:else}
@@ -227,6 +257,7 @@
             <input
               class="w-48 modal-sunken modal-sunken-border border rounded-md px-2 py-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
               placeholder="KEY_NAME"
+              aria-label="New setting name"
               bind:value={newKey}
               disabled={busy}
             />
@@ -234,6 +265,7 @@
             <input
               class="flex-1 modal-sunken modal-sunken-border border rounded-md px-2 py-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
               placeholder="value"
+              aria-label="New setting value"
               bind:value={newValue}
               disabled={busy}
             />
@@ -241,13 +273,13 @@
               <button class="text-muted text-[11px] hover:text-foreground" onclick={() => fillFromOp("new")} disabled={busy} title="Paste a value from 1Password using an op:// reference">from 1Password</button>
             {/if}
             <button class="text-ok text-[11px] hover:underline" onclick={addVar} disabled={busy}>add</button>
-            <button class="text-muted text-[11px] hover:text-zinc-100" onclick={() => (adding = false)} disabled={busy}>cancel</button>
+            <button class="text-muted text-[11px] hover:text-foreground" onclick={() => (adding = false)} disabled={busy}>cancel</button>
           </div>
         {:else}
           <button
-            class="text-xs text-muted hover:text-zinc-100"
+            class="text-xs text-muted hover:text-foreground"
             onclick={() => (adding = true)}
-          >+ Add variable</button>
+          >+ Add a setting</button>
         {/if}
       </div>
     {/if}

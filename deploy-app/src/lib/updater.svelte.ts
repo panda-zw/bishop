@@ -19,7 +19,8 @@ export type UpdaterState =
   | { kind: "available"; version: string; notes: string | null }
   | { kind: "downloading"; version: string; progress: number } // 0..1
   | { kind: "ready"; version: string; notes: string | null }
-  | { kind: "error"; message: string };
+  | { kind: "installing"; version: string }
+  | { kind: "error"; message: string; stage: "check" | "download" | "install" };
 
 function createUpdater() {
   const state = $state({
@@ -41,7 +42,7 @@ function createUpdater() {
       // "click Install, app restarts," not "click Install, wait 2 minutes."
       await download_();
     } catch (e) {
-      state.status = { kind: "error", message: String(e) };
+      state.status = { kind: "error", message: String(e), stage: "check" };
     }
   }
 
@@ -72,18 +73,29 @@ function createUpdater() {
         }
       });
     } catch (e) {
-      state.status = { kind: "error", message: String(e) };
+      state.status = { kind: "error", message: String(e), stage: "download" };
     }
   }
 
   async function installAndRestart() {
     if (!pending) return;
+    // Ignore a second click while the first install is running.
+    if (state.status.kind === "installing") return;
+    const version = pending.version;
+    state.status = { kind: "installing", version };
     try {
       await pending.install();
       await relaunch();
     } catch (e) {
-      state.status = { kind: "error", message: String(e) };
+      state.status = { kind: "error", message: String(e), stage: "install" };
     }
+  }
+
+  /// Try again after an error: re-download if we already know the update,
+  /// otherwise check from scratch.
+  async function retry() {
+    if (pending) await download_();
+    else await check_();
   }
 
   function dismiss() {
@@ -95,6 +107,7 @@ function createUpdater() {
     get status() { return state.status; },
     get dismissed() { return state.dismissed; },
     check: check_,
+    retry,
     installAndRestart,
     dismiss,
   };
