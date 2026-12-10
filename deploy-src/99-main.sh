@@ -1274,7 +1274,13 @@ cmd_deploy() {
 
   # --- Build and push Docker image ---
   info "Building Docker image..."
-  docker build -t "$full_image" --platform linux/amd64 --target production "$SCRIPT_DIR"
+  # Only pass --target when the Dockerfile actually declares a `production`
+  # stage — hand-written single-stage Dockerfiles have no named stages.
+  local target_args=()
+  if grep -qiE '^[[:space:]]*FROM[[:space:]].*[[:space:]]AS[[:space:]]+production[[:space:]]*$' "$SCRIPT_DIR/Dockerfile" 2>/dev/null; then
+    target_args=(--target production)
+  fi
+  docker build -t "$full_image" --platform linux/amd64 ${target_args[@]+"${target_args[@]}"} "$SCRIPT_DIR"
 
   info "Pushing to GHCR..."
   local push_output
