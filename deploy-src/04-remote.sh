@@ -42,6 +42,14 @@ require_valid_github_user() {
   esac
 }
 
+# .env keys handled by `env get/set`: ^[A-Z_][A-Z0-9_]*$
+require_valid_env_key() {
+  case "$1" in
+    ""|[!ABCDEFGHIJKLMNOPQRSTUVWXYZ_]*|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]*)
+      error "Invalid variable name '$1'. Use capital letters, digits and underscores, starting with a letter or underscore (e.g. API_URL)." ;;
+  esac
+}
+
 # Usage: require_valid_remote_part <label> <value> <where>
 require_valid_remote_part() {
   valid_remote_part "$2" \

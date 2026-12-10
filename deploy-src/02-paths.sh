@@ -29,6 +29,20 @@ sh_quote() {
   printf "'%s'" "$s"
 }
 
+# Format a value for an app .env file, which docker compose reads as data
+# (never as shell). Plain values are written as they are. Compose would
+# expand `$VAR` and drop a ` #comment` in unquoted values, so values with
+# `$` or `#`, or with spaces at either end, are single-quoted, which compose
+# keeps literal (a value that itself contains `'` is left as is).
+dotenv_value() {
+  local v="$1"
+  case "$v" in
+    *\'*) ;;
+    *'$'*|*'#'*|' '*|*' ') v="'${v}'" ;;
+  esac
+  printf '%s' "$v"
+}
+
 load_config() {
   [ -f "$CONFIG_FILE" ] || return 0
   # Older configs wrote DOMAIN_TEMPLATES in double quotes, so `${DOMAIN}`

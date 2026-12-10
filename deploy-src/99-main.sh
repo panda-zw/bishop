@@ -1045,7 +1045,15 @@ after=$(grep -E '^[[:space:]]*#?[[:space:]]*email:' "$traefik_yml" || true)
 
 info "Starting shared infrastructure..."
 cd /opt/shared
-set -a; source .env; set +a
+# docker compose reads .env from this folder itself. It isn't sourced: it's
+# data, and a value with $(...) or backticks would run as root. The two
+# values the readiness checks need are read as plain text.
+env_value() {
+  sed -n "s/^$1=//p" .env | head -1 | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/"
+}
+POSTGRES_ADMIN_USER=$(env_value POSTGRES_ADMIN_USER)
+REDIS_PASSWORD=$(env_value REDIS_PASSWORD)
+export POSTGRES_ADMIN_USER REDIS_PASSWORD
 docker compose up -d
 if [ "$before" != "$after" ] && docker ps --format '{{.Names}}' | grep -qx traefik; then
   info "Restarting Traefik to apply the certificate email"
@@ -1229,11 +1237,12 @@ cmd_setup_app() {
       value=$(prompt_default "$desc" "$cached" "$(secret_flag "$key")")
     fi
     if [ -n "$value" ]; then
-      # Quote values with special shell characters
-      if echo "$value" | grep -qE '[<>|&;()$ ]'; then
-        value="\"${value}\""
-      fi
-      apply_var "$key" "$value"
+      # docker compose reads .env as KEY=VALUE data, not as shell, so no
+      # shell quoting (see dotenv_value). A newline would start a new line.
+      case "$value" in
+        *$'\n'*|*$'\r'*) error "The value for ${key} contains a line break, which .env files can't hold." ;;
+      esac
+      apply_var "$key" "$(dotenv_value "$value")"
       cache_set "$key" "$value"
     fi
   }
@@ -1314,8 +1323,9 @@ cmd_setup_app() {
   # Create database
   info "Creating database..."
   # ON_ERROR_STOP: without it psql exits 0 on SQL errors and setup-app
-  # reported success with no database.
-  remote "set -a && source /opt/shared/.env && set +a && docker exec -i shared-postgres psql -v ON_ERROR_STOP=1 -U \"\$POSTGRES_ADMIN_USER\" -d postgres" <<EOSQL || error "Creating the database failed. See the psql output above."
+  # reported success with no database. The admin user is read from the
+  # shared .env as text; sourcing it would run its values as shell.
+  remote "docker exec -i shared-postgres psql -v ON_ERROR_STOP=1 -U \"\$(sed -n 's/^POSTGRES_ADMIN_USER=//p' /opt/shared/.env | head -1 | tr -d \"\\\"'\")\" -d postgres" <<EOSQL || error "Creating the database failed. See the psql output above."
 DO \$\$
 BEGIN
     IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '${db_user}') THEN
@@ -1434,96 +1444,83 @@ cmd_deploy() {
   # --- Validate .env files before deploying ---
   info "Validating .env files..."
 
+  # Check an .env file on the server without running it: docker compose
+  # reads it as data, so it's never sourced. Lines must be KEY=VALUE, a
+  # comment or blank; a quoted value may span lines.
   validate_and_fix_env() {
     local env_path="$1"
     local env_label="$2"
+    local problems check_script
+    read -r -d '' check_script <<'CHECK_ENV' || true
+[ -f "$F" ] || exit 0
+awk '
+  function report(n, why, text) {
+    # Show the key, never the value: a broken line may hold a secret.
+    if (match(text, /[=:]/)) text = substr(text, 1, RSTART) "..."
+    else if (length(text) > 12) text = substr(text, 1, 12) "..."
+    printf "%d\t%s\t%s\n", n, why, text
+  }
+  {
+    line = $0
+    sub(/\r$/, "", line)
+    if (inq != "") { if (index(line, inq) > 0) inq = ""; next }
+    if (line ~ /^[ \t]*$/ || line ~ /^[ \t]*#/) next
+    sub(/^[ \t]+/, "", line)
+    sub(/^export[ \t]+/, "", line)
+    # compose also accepts spaces around "=" and YAML-style KEY: VALUE
+    if (line !~ /^[A-Za-z_][A-Za-z0-9_.-]*[ \t]*[=:]/) { report(NR, "not KEY=VALUE", line); next }
+    match(line, /[=:]/)
+    val = substr(line, RSTART + 1)
+    sub(/^[ \t]+/, "", val)
+    q = substr(val, 1, 1)
+    if ((q == "\"" || q == "\047") && index(substr(val, 2), q) == 0) { inq = q; start = NR; startline = line }
+  }
+  END { if (inq != "") report(start, "quote is never closed", startline) }
+' "$F"
+CHECK_ENV
 
     while true; do
-      # Try sourcing the .env on the server — capture errors
-      local env_error
-      env_error=$(remote "bash -c 'set -a; source ${env_path} 2>&1' 2>&1") || true
+      problems=$(printf 'F=%q\n%s\n' "$env_path" "$check_script" | remote bash -s) || true
 
-      if echo "$env_error" | grep -q "syntax error\|unexpected token\|bad substitution"; then
-        # Find the problematic line
-        local error_line
-        error_line=$(echo "$env_error" | grep -oE 'line [0-9]+' | head -1 | grep -oE '[0-9]+')
-
-        echo ""
-        error_no_exit "${env_label} has a syntax error"
-
-        if [ -n "$error_line" ]; then
-          # Show context around the error
-          echo ""
-          echo -e "${YELLOW}  Error near line ${error_line}:${NC}"
-          remote "sed -n '$((error_line > 2 ? error_line - 2 : 1)),${error_line}p' ${env_path}" | while IFS= read -r line; do
-            echo "    $line"
-          done
-          echo ""
-
-          # Get the problematic line content
-          local bad_line
-          bad_line=$(remote "sed -n '${error_line}p' ${env_path}")
-          local bad_key
-          bad_key=$(echo "$bad_line" | cut -d'=' -f1)
-          local bad_value
-          bad_value=$(echo "$bad_line" | cut -d'=' -f2-)
-
-          echo -e "${YELLOW}  Tip: Values with special characters (<, >, &, etc.) need quotes${NC}"
-          echo ""
-
-          pick_option "How do you want to fix this?" \
-            "Auto-fix — wrap the value in quotes" \
-            "Edit — enter a new value for ${bad_key}" \
-            "SSH — open a shell to fix it manually" \
-            "Skip — continue anyway (may fail)"
-
-          case $MENU_RESULT in
-            1)
-              # Auto-quote the value
-              remote "sed -i '${error_line}s|^${bad_key}=.*|${bad_key}=\"${bad_value}\"|' ${env_path}"
-              info "Fixed: ${bad_key} value wrapped in quotes"
-              continue  # Re-validate
-              ;;
-            2)
-              # Let user enter new value
-              local new_value
-              new_value=$(prompt_default "New value for ${bad_key}" "")
-              if [ -n "$new_value" ]; then
-                # Quote if it has special chars
-                if echo "$new_value" | grep -qE '[<>|&;()$ ]'; then
-                  new_value="\"${new_value}\""
-                fi
-                remote "sed -i '${error_line}s|^${bad_key}=.*|${bad_key}=${new_value}|' ${env_path}"
-                info "Updated ${bad_key}"
-              fi
-              continue  # Re-validate
-              ;;
-            3)
-              # Open SSH for manual fix
-              warn "Fix the file at ${env_path}, then exit the shell to continue"
-              ssh -t "${SSH_USER}@${SSH_HOST}" "nano ${env_path} || vi ${env_path}"
-              continue  # Re-validate
-              ;;
-            4)
-              warn "Skipping validation — deploy may fail"
-              break
-              ;;
-          esac
-        else
-          # Can't pinpoint the line
-          echo -e "  ${env_error}"
-          echo ""
-          if confirm "Open SSH to fix ${env_path} manually?"; then
-            ssh -t "${SSH_USER}@${SSH_HOST}" "nano ${env_path} || vi ${env_path}"
-            continue
-          else
-            break
-          fi
-        fi
-      else
-        # No errors
+      if [ -z "$problems" ]; then
         break
       fi
+
+      echo ""
+      error_no_exit "${env_label} has lines docker compose can't read (${env_path}):"
+      local n why text
+      while IFS=$'\t' read -r n why text; do
+        echo "    line ${n}: ${why}  (${text})"
+      done <<< "$problems"
+      echo "  Each line should be KEY=VALUE, a # comment or blank. Values need no shell quoting."
+      echo ""
+
+      # Without a terminal nobody can fix it now. docker compose gives the
+      # final word, so carry on rather than guess.
+      if [ ! -t 0 ]; then
+        warn "Continuing anyway. Fix it with: ./deploy env ${ENV_NAME} edit"
+        break
+      fi
+
+      pick_option "How do you want to fix this?" \
+        "Edit — open the file on the server in an editor" \
+        "Skip — continue anyway (may fail)" \
+        "Stop — cancel this deploy"
+
+      case $MENU_RESULT in
+        1)
+          warn "Fix the file at ${env_path}, then exit the editor to continue"
+          ssh -t "${SSH_USER}@${SSH_HOST}" "nano ${env_path} || vi ${env_path}"
+          continue  # Re-validate
+          ;;
+        2)
+          warn "Skipping validation — deploy may fail"
+          break
+          ;;
+        3)
+          error "Deploy cancelled. Fix ${env_path} and deploy again."
+          ;;
+      esac
     done
   }
 
@@ -1583,12 +1580,13 @@ for dir in $DATA_DIRS; do
   mkdir -p -- "/mnt/data/apps/${APP_NAME}/${dir}"
 done
 
+# docker compose reads .env from the project folder itself (and env_file
+# passes it to the container), so the .env files aren't sourced here: they
+# are data, and sourcing would run any $(...) or backticks in them as root.
 cd /opt/shared
-set -a; source .env; set +a
 docker compose up -d --remove-orphans
 
 cd "${APP_DIR}"
-set -a; source .env; set +a
 export APP_VERSION="${FULL_IMAGE##*:}"
 
 echo "Pulling ${FULL_IMAGE}..."
@@ -1787,7 +1785,7 @@ cmd_setup_github() {
 
 cmd_logs() {
   remote_check
-  remote "cd ${APP_DIR} && set -a && source .env && set +a && docker compose -f docker-compose.prod.yml logs -f --tail 100"
+  remote "cd ${APP_DIR} && docker compose -f docker-compose.prod.yml logs -f --tail 100"
 }
 
 # =============================================================================
@@ -1798,10 +1796,10 @@ cmd_status() {
   remote_check
   echo ""
   echo -e "${CYAN}--- ${APP_NAME} ---${NC}"
-  remote "cd ${APP_DIR} && set -a && source .env && set +a && docker compose -f docker-compose.prod.yml ps" 2>/dev/null || echo "  (not running)"
+  remote "cd ${APP_DIR} && docker compose -f docker-compose.prod.yml ps" 2>/dev/null || echo "  (not running)"
   echo ""
   echo -e "${CYAN}--- Shared Infrastructure ---${NC}"
-  remote "cd /opt/shared && set -a && source .env && set +a && docker compose ps"
+  remote "cd /opt/shared && docker compose ps"
 }
 
 # =============================================================================
@@ -1867,7 +1865,7 @@ cmd_check() {
   redis_status=$(remote "docker inspect -f '{{.State.Status}}' shared-redis 2>/dev/null" || echo "missing")
   if [ "$redis_status" = "running" ]; then
     local redis_ping
-    redis_ping=$(remote "set -a && source /opt/shared/.env && set +a && docker exec shared-redis redis-cli -a \"\$REDIS_PASSWORD\" ping 2>/dev/null" || echo "fail")
+    redis_ping=$(remote "docker exec shared-redis redis-cli --no-auth-warning -a \"\$(sed -n 's/^REDIS_PASSWORD=//p' /opt/shared/.env | head -1 | tr -d \"\\\"'\")\" ping 2>/dev/null" || echo "fail")
     if echo "$redis_ping" | grep -q "PONG"; then
       check_pass "Redis is running and responding"
     else
@@ -2100,12 +2098,12 @@ cmd_env() {
       remote "cat ${APP_DIR}/.env" | while IFS= read -r line; do
         if [[ "$line" =~ ^#.* ]]; then
           echo -e "  ${YELLOW}${line}${NC}"
-        elif [[ "$line" =~ ^[A-Z_]+=.+ ]]; then
+        elif [[ "$line" == *=* ]]; then
           local key="${line%%=*}"
           local val="${line#*=}"
           # Mask secrets
-          if echo "$key" | grep -qiE 'SECRET|PASSWORD|KEY|TOKEN'; then
-            val="${val:0:4}••••"
+          if is_secret_key "$key"; then
+            val="••••"
           fi
           echo -e "  ${CYAN}${key}${NC}=${val}"
         elif [ -n "$line" ]; then
@@ -2118,52 +2116,83 @@ cmd_env() {
       ;;
 
     get)
-      local key
-      key=$(prompt_required "Variable name")
-      key=$(echo "$key" | tr '[:lower:]' '[:upper:]')
-      local val
-      val=$(remote "grep '^${key}=' ${APP_DIR}/.env | cut -d'=' -f2-")
-      if [ -n "$val" ]; then
-        echo -e "\n  ${CYAN}${key}${NC}=${val}\n"
-      else
+      local key="${ENV_KEY_ARG:-}"
+      if [ -z "$key" ]; then
+        key=$(prompt_required "Variable name")
+      fi
+      key=$(printf '%s' "$key" | tr '[:lower:]' '[:upper:]')
+      require_valid_env_key "$key"
+      local line
+      line=$(remote "grep -m1 '^${key}=' ${APP_DIR}/.env" || true)
+      if [ -z "$line" ]; then
         warn "${key} not found in .env"
+      elif is_secret_key "$key"; then
+        local val="${line#*=}"
+        echo -e "\n  ${CYAN}${key}${NC}=•••• (hidden, ${#val} characters; see it with ./deploy env ${ENV_NAME} edit)\n"
+      else
+        echo -e "\n  ${CYAN}${key}${NC}=${line#*=}\n"
       fi
       ;;
 
     set)
-      local key
-      key=$(prompt_required "Variable name")
-      key=$(echo "$key" | tr '[:lower:]' '[:upper:]')
+      local key="${ENV_KEY_ARG:-}"
+      if [ -z "$key" ]; then
+        key=$(prompt_required "Variable name")
+      fi
+      key=$(printf '%s' "$key" | tr '[:lower:]' '[:upper:]')
+      require_valid_env_key "$key"
 
-      # Show current value if exists
+      # Show current value if exists (never a secret's)
       local current
-      current=$(remote "grep '^${key}=' ${APP_DIR}/.env | cut -d'=' -f2-" 2>/dev/null || echo "")
+      current=$(remote "grep -m1 '^${key}=' ${APP_DIR}/.env" 2>/dev/null || true)
       if [ -n "$current" ]; then
-        info "Current value: ${current}"
+        if is_secret_key "$key"; then
+          info "${key} is already set (value hidden)"
+        else
+          info "Current value: ${current#*=}"
+        fi
       fi
 
       local val
-      val=$(prompt_required "Value for ${key}")
-
-      # Quote if special characters
-      if echo "$val" | grep -qE '[<>|&;()$ ]'; then
-        val="\"${val}\""
+      val=$(env_override "$key")
+      if [ -z "$val" ]; then
+        val=$(prompt_required "Value for ${key}" "" "$key" "$(secret_flag "$key")") || exit 1
       fi
+      case "$val" in
+        *$'\n'*|*$'\r'*) error "The value for ${key} contains a line break, which .env files can't hold." ;;
+      esac
+      val=$(dotenv_value "$val")
 
-      # Check if key exists — update or append
-      local exists
-      exists=$(remote "grep -c '^${key}=' ${APP_DIR}/.env" 2>/dev/null || echo "0")
-      if [ "$exists" -gt 0 ]; then
-        remote "sed -i 's|^${key}=.*|${key}=${val}|' ${APP_DIR}/.env"
-        info "Updated ${key}"
-      else
-        remote "echo '${key}=${val}' >> ${APP_DIR}/.env"
-        info "Added ${key}"
-      fi
+      # The value travels base64-encoded inside a script on ssh's stdin, and
+      # awk writes it from the environment: nothing in it is ever parsed by
+      # a shell or by sed.
+      local b64 set_script state
+      b64=$(printf '%s' "$val" | base64 | tr -d '\n')
+      read -r -d '' set_script <<'SET_ENV' || true
+set -euo pipefail
+V=$(printf '%s' "$B64" | base64 -d)
+umask 077
+state=Added
+if grep -q "^${K}=" "$F" 2>/dev/null; then state=Updated; fi
+tmp=$(mktemp "${F}.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+K="$K" V="$V" awk '
+  index($0, ENVIRON["K"] "=") == 1 { if (!done) print ENVIRON["K"] "=" ENVIRON["V"]; done = 1; next }
+  { print }
+  END { if (!done) print ENVIRON["K"] "=" ENVIRON["V"] }
+' "$F" > "$tmp"
+chmod 600 "$tmp"
+mv "$tmp" "$F"
+trap - EXIT
+echo "$state"
+SET_ENV
+      state=$(printf 'F=%q\nK=%q\nB64=%q\n%s\n' "${APP_DIR}/.env" "$key" "$b64" "$set_script" | remote bash -s) \
+        || error "Couldn't update ${APP_DIR}/.env on the server. See the output above."
+      info "${state:-Updated} ${key}"
 
       echo ""
       if confirm "Restart app to apply?"; then
-        remote "cd ${APP_DIR} && set -a && source .env && set +a && docker compose -f docker-compose.prod.yml restart app" 2>&1
+        remote "cd ${APP_DIR} && docker compose -f docker-compose.prod.yml restart app" 2>&1
         info "App restarted"
       else
         warn "Remember to restart: ./deploy restart ${ENV_NAME}"
@@ -2174,14 +2203,14 @@ cmd_env() {
       ssh -t "${SSH_USER}@${SSH_HOST}" "nano ${APP_DIR}/.env || vi ${APP_DIR}/.env"
       echo ""
       if confirm "Restart app to apply changes?"; then
-        remote "cd ${APP_DIR} && set -a && source .env && set +a && docker compose -f docker-compose.prod.yml restart app" 2>&1
+        remote "cd ${APP_DIR} && docker compose -f docker-compose.prod.yml restart app" 2>&1
         info "App restarted"
       fi
       ;;
 
     restart)
       info "Restarting ${APP_NAME}..."
-      remote "cd ${APP_DIR} && set -a && source .env && set +a && docker compose -f docker-compose.prod.yml restart app" 2>&1
+      remote "cd ${APP_DIR} && docker compose -f docker-compose.prod.yml restart app" 2>&1
       info "Done"
       ;;
   esac
@@ -2194,7 +2223,7 @@ cmd_env() {
 cmd_restart() {
   remote_check
   info "Restarting ${APP_NAME}..."
-  remote "cd ${APP_DIR} && set -a && source .env && set +a && docker compose -f docker-compose.prod.yml restart app" 2>&1
+  remote "cd ${APP_DIR} && docker compose -f docker-compose.prod.yml restart app" 2>&1
   info "Done"
 }
 
@@ -2258,8 +2287,10 @@ case "$COMMAND" in
     ;;
   env)
     parse_remote
-    # Support ./deploy env set staging KEY=VALUE shorthand
+    # ./deploy env <env> [list|get|set|edit|restart] [KEY]
+    # (set takes the value from a prompt or DEPLOY_ENV_<KEY>)
     ENV_SUBCMD="${3:-}"
+    ENV_KEY_ARG="${4:-}"
     cmd_env
     ;;
   restart)
