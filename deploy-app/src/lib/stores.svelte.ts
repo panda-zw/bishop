@@ -14,9 +14,11 @@
 
 import type { Project, Environment } from "./types";
 import { api } from "./api";
-import { confirmDialog } from "./confirm.svelte";
+import { confirmDialog, confirmDiscard } from "./confirm.svelte";
 import { toast } from "./toast.svelte";
 import { tasks } from "./tasks.svelte";
+import { errText, rawError } from "./errors";
+import { getSavedAcmeEmail } from "./acme";
 
 /// Environment health states shown by the sidebar dots.
 ///   unknown  — haven't checked yet (initial load, or checking in progress)
@@ -34,7 +36,16 @@ function createAppState() {
     /// Keyed by `${projectPath}::${envName}`.
     envStatuses: {} as Record<string, EnvStatus>,
     sidebarCollapsed: false,
+    /// Which page fills the main area: one environment, or monitoring.
+    view: "env" as "env" | "monitor",
+    /// Monitoring drill-down: the (project, env) shown in detail, if any.
+    monitorFocus: null as { projectPath: string; env: string } | null,
+    /// Set when the project list couldn't be read (e.g. a damaged settings file).
+    loadError: null as string | null,
   });
+
+  /// (project, env) pairs with a probe in flight — slow SSH calls must not stack up.
+  const probing = new Set<string>();
 
   // Hydrate from localStorage — the reactive proxy is already installed.
   try {
@@ -61,13 +72,89 @@ function createAppState() {
 
     get sidebarCollapsed() { return state.sidebarCollapsed; },
 
+    get view() { return state.view; },
+    get monitorFocus() { return state.monitorFocus; },
+    /// Open the monitoring page, optionally drilled into one app.
+    openMonitor(focus: { projectPath: string; env: string } | null = null) {
+      state.view = "monitor";
+      state.monitorFocus = focus;
+    },
+
+    get loadError() { return state.loadError; },
+
     // ---- methods ----
-    selectProject(p: Project) {
+    /// Select a project. Re-selecting the active project keeps the current
+    /// environment; pass `envName` to pick one explicitly (e.g. the one a
+    /// wizard just created).
+    selectProject(p: Project, envName?: string) {
+      state.view = "env";
+      const same = state.activeProject?.path === p.path;
       state.activeProject = p;
-      state.activeEnv = p.remotes[0] ?? null;
+      const wanted = envName ?? (same ? state.activeEnv?.name : undefined);
+      state.activeEnv =
+        (wanted ? p.remotes.find(e => e.name === wanted) : undefined) ?? p.remotes[0] ?? null;
+    },
+
+    /// Add or replace a project by path — never creates a duplicate row.
+    upsertProject(p: Project) {
+      const i = state.projects.findIndex(x => x.path === p.path);
+      state.projects = i >= 0
+        ? state.projects.map(x => (x.path === p.path ? p : x))
+        : [...state.projects, p];
+    },
+
+    /// (Re)load the project list. A failure is kept in `loadError` so the UI
+    /// can say what happened instead of looking like "no projects".
+    async loadProjects(): Promise<boolean> {
+      try {
+        const list = await api.listProjects();
+        state.projects = list;
+        state.loadError = null;
+        const cur = state.activeProject;
+        if (cur) {
+          const fresh = list.find(p => p.path === cur.path);
+          if (fresh) {
+            // Refreshing the list must not pull the user off the monitoring page.
+            const view = state.view;
+            self.selectProject(fresh);
+            state.view = view;
+          }
+        }
+        return true;
+      } catch (e) {
+        state.loadError = rawError(e);
+        return false;
+      }
+    },
+
+    /// Stop tracking a project (files on disk are untouched). Asks first.
+    async removeProject(path: string): Promise<boolean> {
+      const ok = await confirmDialog.ask({
+        title: "Remove project from Bishop?",
+        message: "Bishop will stop tracking this project. Files on disk are untouched.",
+        confirmLabel: "Remove",
+        destructive: true,
+      });
+      if (!ok) return false;
+      try {
+        await api.removeProject(path);
+      } catch (e) {
+        toast.error("Couldn't remove the project", errText(e));
+        return false;
+      }
+      state.projects = state.projects.filter(p => p.path !== path);
+      api.refreshTray().catch(() => {});
+      if (state.activeProject?.path === path) {
+        const next = state.projects[0];
+        if (next) self.selectProject(next);
+        else { state.activeProject = null; state.activeEnv = null; }
+      }
+      toast.success("Project removed");
+      return true;
     },
 
     selectEnv(e: Environment) {
+      state.view = "env";
       state.activeEnv = e;
     },
 
@@ -98,6 +185,8 @@ function createAppState() {
       const project = state.projects.find(p => p.path === projectPath);
       const env = project?.remotes.find(e => e.name === envName);
       if (!env) return;
+      if (probing.has(key)) return;
+      probing.add(key);
 
       try {
         const containers = await api.getContainers(projectPath, envName);
@@ -122,6 +211,8 @@ function createAppState() {
       } catch {
         // SSH unreachable or docker ps errored — surface as down.
         state.envStatuses = { ...state.envStatuses, [key]: "down" };
+      } finally {
+        probing.delete(key);
       }
     },
 
@@ -140,10 +231,16 @@ export const app = createAppState();
 export type AppStore = ReturnType<typeof createAppState>;
 
 /// UI flags for modals + imperative actions the command palette can trigger.
+export type EnvTab = "overview" | "history" | "settings";
+
 function createDashActions() {
   const state = $state({
-    showEnv: false,
-    showHistory: false,
+    /// Which tab of the environment page is showing.
+    tab: "overview" as EnvTab,
+    /// The App settings tab holds an unsaved edit — switching away asks first.
+    settingsDirty: false,
+    /// "<project>\n<env>" keys whose saved app settings aren't live until a restart.
+    needsRestart: {} as Record<string, number>,
     showSettings: false,
     showInit: false,
     showOnboarding: false,
@@ -153,14 +250,39 @@ function createDashActions() {
       | "compose" | "dockerfile" | "dockerignore"
       | "sharedCompose" | "sharedTraefik" | "sharedInitDb",
     restarting: false,
+    /// Folder the Setup wizard should start with (e.g. a project with no environments).
+    initPath: null as string | null,
+    /// A deploy was interrupted to create deployment files; resume it once they're saved.
+    resumeDeploy: false,
+    scaffoldSaved: false,
   });
 
   const self = {
-    get showEnv() { return state.showEnv; },
-    set showEnv(v: boolean) { state.showEnv = v; },
+    get tab() { return state.tab; },
+    get settingsDirty() { return state.settingsDirty; },
 
-    get showHistory() { return state.showHistory; },
-    set showHistory(v: boolean) { state.showHistory = v; },
+    needsRestart(projectPath: string, env: string) {
+      return `${projectPath}\n${env}` in state.needsRestart;
+    },
+    /// When the settings were last saved, or null if nothing is waiting.
+    needsRestartSince(projectPath: string, env: string): number | null {
+      return state.needsRestart[`${projectPath}\n${env}`] ?? null;
+    },
+    markNeedsRestart(projectPath: string, env: string, on: boolean) {
+      const k = `${projectPath}\n${env}`;
+      const { [k]: _, ...rest } = state.needsRestart;
+      state.needsRestart = on ? { ...rest, [k]: Date.now() } : rest;
+    },
+    set settingsDirty(v: boolean) { state.settingsDirty = v; },
+
+    /// Switch the environment page's tab. Leaving App settings with an
+    /// unsaved edit asks before throwing it away.
+    async setTab(next: EnvTab) {
+      if (next === state.tab) return;
+      if (state.tab === "settings" && state.settingsDirty && !(await confirmDiscard())) return;
+      state.settingsDirty = false;
+      state.tab = next;
+    },
 
     get showSettings() { return state.showSettings; },
     set showSettings(v: boolean) { state.showSettings = v; },
@@ -188,9 +310,31 @@ function createDashActions() {
 
     get restarting() { return state.restarting; },
 
+    get initPath() { return state.initPath; },
+
+    get resumeDeploy() { return state.resumeDeploy; },
+    set resumeDeploy(v: boolean) { state.resumeDeploy = v; },
+    get scaffoldSaved() { return state.scaffoldSaved; },
+    set scaffoldSaved(v: boolean) { state.scaffoldSaved = v; },
+
+    /// True while a deploy for the active environment is running.
+    get deploying(): boolean {
+      return !!app.activeProject && !!app.activeEnv
+        && tasks.isDeploying(app.activeProject.path, app.activeEnv.name);
+    },
+
     async deploy() {
       if (!app.activeProject || !app.activeEnv) return;
       const env = app.activeEnv;
+      const proj = app.activeProject;
+
+      // One deploy per environment at a time (button, ⌘D, palette, double click).
+      const alreadyRunning = tasks.runningDeploy(proj.path, env.name);
+      if (alreadyRunning) {
+        toast.info(`A deploy to ${env.name} is already running`, "Showing its progress.");
+        tasks.show(alreadyRunning.id);
+        return;
+      }
 
       // Prerequisite check — the CLI scp's several files to the server during
       // every deploy. Missing any of them produces a cryptic scp error; detect
@@ -209,13 +353,15 @@ function createDashActions() {
         if (missing.length > 0) {
           const list = missing.map(m => `• ${m.label}`).join("\n");
           const open = await confirmDialog.ask({
-            title: `${missing.length} deployment file${missing.length === 1 ? "" : "s"} missing`,
-            message: `The CLI needs these before it can scp them to the server:\n\n${list}\n\nBishop can scaffold them with sensible defaults — review and edit before saving.`,
-            confirmLabel: "Open scaffold",
+            title: `${missing.length} setup file${missing.length === 1 ? "" : "s"} missing`,
+            message: `Bishop needs these files before it can copy your app to the server:\n\n${list}\n\nBishop can create them with sensible defaults. You can review and edit them before saving, and the deploy continues afterwards.`,
+            confirmLabel: "Review and create",
             cancelLabel: "Cancel deploy",
           });
           if (!open) return;
           state.scaffoldInitialTab = missing[0].key;
+          state.scaffoldSaved = false;
+          state.resumeDeploy = true;
           state.showScaffold = true;
           return;
         }
@@ -229,17 +375,17 @@ function createDashActions() {
         if (migrations.length > 0) {
           const fixList = migrations.map(m => `• ${m.summary}`).join("\n");
           const ok = await confirmDialog.ask({
-            title: "Update docker-compose.prod.yml before deploying?",
-            message: `Found known stale patterns in .deploy/infra/docker-compose.prod.yml that will fail on the server:\n\n${fixList}\n\nBishop can patch them in place. Every other line in your compose file stays untouched.`,
-            confirmLabel: "Patch and deploy",
+            title: "Fix an out-of-date setup file before deploying?",
+            message: `Your docker-compose.prod.yml (in .deploy/infra) has settings from an older Bishop version that will fail on the server:\n\n${fixList}\n\nBishop can fix these in place. Every other line stays untouched.`,
+            confirmLabel: "Fix and deploy",
             cancelLabel: "Cancel",
           });
           if (!ok) return;
           try {
             await applyComposeMigrations(app.activeProject.path, migrations);
-            toast.success("Patched docker-compose.prod.yml");
+            toast.success("Updated docker-compose.prod.yml");
           } catch (e) {
-            toast.error("Patch failed", String(e));
+            toast.error("Couldn't update the file", errText(e));
             return;
           }
         }
@@ -249,18 +395,18 @@ function createDashActions() {
       const ok = await confirmDialog.ask({
         title: `Deploy to ${env.name}?`,
         message: isProd
-          ? `This runs ./deploy ${env.name} against ${env.ssh_host} — a production environment. Proceed?`
-          : `This runs ./deploy ${env.name} against ${env.ssh_host}. The current app container will be replaced.`,
+          ? `Bishop will send your latest code to ${env.ssh_host} and replace the running app. This is a live production environment, so visitors may notice a brief interruption.`
+          : `Bishop will send your latest code to ${env.ssh_host} and replace the running app with the new version. (Behind the scenes this runs ./deploy ${env.name}.)`,
         confirmLabel: "Deploy",
         destructive: isProd,
       });
       if (!ok) return;
-      try { await tasks.startDeploy(app.activeProject.path, env.name); }
-      catch (e) { toast.error("Failed to start deploy", String(e)); }
+      try { await tasks.startDeploy(proj.path, env.name); }
+      catch (e) { toast.error("Couldn't start the deploy", errText(e)); }
     },
 
-    openEnv() { if (app.activeProject && app.activeEnv) state.showEnv = true; },
-    openHistory() { if (app.activeProject && app.activeEnv) state.showHistory = true; },
+    openEnv() { if (app.activeProject && app.activeEnv) void self.setTab("settings"); },
+    openHistory() { if (app.activeProject && app.activeEnv) void self.setTab("history"); },
 
     openTerminal() {
       // Dynamic import to avoid the circular stores ↔ terminals dependency.
@@ -279,51 +425,59 @@ function createDashActions() {
     },
 
     openSettings() { state.showSettings = true; },
-    openInit() { state.showInit = true; },
+    openInit(path?: string) { state.initPath = path ?? null; state.showInit = true; },
 
     async runCheck() {
       if (!app.activeProject || !app.activeEnv) return;
       try { await tasks.startHealthCheck(app.activeProject.path, app.activeEnv.name); }
-      catch (e) { toast.error("Failed to start check", String(e)); }
+      catch (e) { toast.error("Couldn't start the check", errText(e)); }
     },
 
     async runStep(sub: "setup-server" | "setup-app") {
       if (!app.activeProject || !app.activeEnv) return;
       const env = app.activeEnv;
       const ok = await confirmDialog.ask({
-        title: `Run ${sub} on ${env.name}?`,
+        title: sub === "setup-server" ? `Prepare ${env.ssh_host}?` : `Prepare the app on ${env.ssh_host}?`,
         message: sub === "setup-server"
-          ? `Installs Docker, Traefik, shared Postgres and Redis on ${env.ssh_host}. Safe to re-run — takes ~3–5 minutes.`
-          : `Bootstraps this app's config and .env on ${env.ssh_host}. Safe to re-run.`,
-        confirmLabel: "Run",
+          ? `Installs what the server needs to run your apps: Docker, a web server that handles HTTPS (Traefik), and shared database and cache services (Postgres, Redis). Safe to repeat. Takes about 3–5 minutes.`
+          : `Creates this app's folder and settings file (.env) on the server. Safe to repeat.`,
+        confirmLabel: "Start",
       });
       if (!ok) return;
       try {
         await tasks.startCliStep(app.activeProject.path, sub, env.name, {
-          title: sub === "setup-server" ? `Set up server — ${env.name}` : `Set up app — ${env.name}`,
+          title: sub === "setup-server" ? `Prepare server — ${env.name}` : `Prepare app — ${env.name}`,
           description: sub === "setup-server"
-            ? `Installs Docker, Traefik, shared Postgres/Redis on ${env.ssh_host}.`
-            : `Bootstraps this app's config and .env on ${env.ssh_host}.`,
+            ? `Installing Docker, Traefik, Postgres and Redis on ${env.ssh_host}.`
+            : `Creating this app's folder and .env on ${env.ssh_host}.`,
+          acmeEmail: sub === "setup-server" ? (getSavedAcmeEmail() || null) : null,
         });
-      } catch (e) { toast.error(`Failed to start ${sub}`, String(e)); }
+      } catch (e) { toast.error(`Couldn't start the ${sub === "setup-server" ? "server" : "app"} setup`, errText(e)); }
     },
 
     async restart() {
       const proj = app.activeProject; const env = app.activeEnv;
       if (!proj || !env) return;
+      if (state.restarting) return;
+      if (tasks.isDeploying(proj.path, env.name)) {
+        toast.info("A deploy is in progress", `Wait for the deploy to ${env.name} to finish before restarting.`);
+        return;
+      }
       const ok = await confirmDialog.ask({
-        title: `Restart app on ${env.name}?`,
-        message: `This stops and starts the "app" container on ${env.ssh_host}. In-flight requests may be dropped.`,
+        title: `Restart the app on ${env.name}?`,
+        message: `Stops and starts the main app on ${env.ssh_host}. Visitors may see a brief interruption.`,
         confirmLabel: "Restart",
         destructive: true,
       });
       if (!ok) return;
+      if (tasks.isDeploying(proj.path, env.name)) return;
       state.restarting = true;
       try {
         await api.restartService(proj.path, env.name, "app");
+        self.markNeedsRestart(proj.path, env.name, false);
         toast.success(`Restarted app on ${env.name}`);
       } catch (e) {
-        toast.error("Restart failed", String(e));
+        toast.error("Restart failed", errText(e));
       } finally {
         state.restarting = false;
       }

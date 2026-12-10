@@ -5,6 +5,8 @@
   import Field from "./ui/Field.svelte";
   import { hosts } from "../hosts.svelte";
   import { toast } from "../toast.svelte";
+  import { confirmDialog, confirmDiscard } from "../confirm.svelte";
+  import { errText } from "../errors";
   import type { SavedHost } from "../types";
 
   interface Props {
@@ -48,7 +50,9 @@
         initial_cwd: initialCwd.trim() || null,
         notes: notes.trim() || null,
         use_tmux: useTmux,
-        tmux_session: null,
+        // Pin the tmux session name so renaming the host doesn't strand the
+        // programs still running in the old session.
+        tmux_session: existing ? (existing.tmux_session ?? existing.label) : label.trim(),
       };
       if (existing) {
         await hosts.update({ ...existing, ...payload });
@@ -59,28 +63,54 @@
       }
       onClose();
     } catch (e) {
-      error = String(e);
+      error = errText(e);
     } finally {
       busy = false;
     }
   }
 
+  const dirty = $derived(
+    !busy && (
+      label.trim() !== (existing?.label ?? "") ||
+      host.trim() !== (existing?.host ?? "") ||
+      user.trim() !== (existing?.user ?? "root") ||
+      identity.trim() !== (existing?.identity ?? "") ||
+      proxyJump.trim() !== (existing?.proxy_jump ?? "") ||
+      initialCwd.trim() !== (existing?.initial_cwd ?? "") ||
+      notes.trim() !== (existing?.notes ?? "") ||
+      useTmux !== (existing?.use_tmux ?? false) ||
+      (port || null) !== (existing?.port ?? null)
+    ),
+  );
+
+  async function cancel() {
+    if (dirty && !(await confirmDiscard())) return;
+    onClose();
+  }
+
   async function remove() {
     if (!existing) return;
+    const ok = await confirmDialog.ask({
+      title: `Delete "${existing.label}"?`,
+      message: "This removes the saved host from Bishop. The server itself is not affected.",
+      confirmLabel: "Delete host",
+      destructive: true,
+    });
+    if (!ok) return;
     busy = true; error = null;
     try {
       await hosts.remove(existing.id);
       toast.success("Host removed");
       onClose();
     } catch (e) {
-      error = String(e);
+      error = errText(e);
     } finally {
       busy = false;
     }
   }
 </script>
 
-<Modal title={existing ? "Edit host" : "Add host"} {onClose}>
+<Modal title={existing ? "Edit host" : "Add host"} {onClose} {dirty}>
   <div class="p-5 space-y-4">
     <Field
       label="Name"
@@ -172,7 +202,7 @@
     {#if existing}
       <Button size="sm" variant="ghost" class="text-err hover:bg-err/10 mr-auto" onclick={remove} disabled={busy}>Delete</Button>
     {/if}
-    <Button size="sm" variant="outline" onclick={onClose} disabled={busy}>Cancel</Button>
+    <Button size="sm" variant="outline" onclick={cancel} disabled={busy}>Cancel</Button>
     <Button size="sm" disabled={busy || !label.trim() || !user.trim() || !host.trim()} onclick={save}>
       {busy ? "Saving…" : existing ? "Save" : "Add"}
     </Button>

@@ -3,6 +3,18 @@
   import Modal from "./Modal.svelte";
   import Button from "./ui/Button.svelte";
   import ErrorBanner from "./ErrorBanner.svelte";
+  import { app, dashActions } from "../stores.svelte";
+
+  /// What "try again" does for a finished task — only offered when the task
+  /// belongs to the environment currently selected (the actions act on it).
+  function retryFor(t: Task): (() => void) | undefined {
+    if (app.activeProject?.path !== t.projectPath || app.activeEnv?.name !== t.env) return undefined;
+    if (t.kind === "deploy") return () => { tasks.hide(); void dashActions.deploy(); };
+    if (t.kind === "check") return () => { tasks.hide(); void dashActions.runCheck(); };
+    const m = /^\.\/deploy (setup-server|setup-app) /.exec(t.commandLine);
+    if (m) return () => { tasks.hide(); void dashActions.runStep(m[1] as "setup-server" | "setup-app"); };
+    return undefined;
+  }
 
   let viewport: HTMLDivElement | null = $state(null);
   let shouldAutoscroll = $state(true);
@@ -25,12 +37,19 @@
     }
   });
 
+  // A newly opened task starts pinned to the bottom.
+  let lastShown: string | null = null;
+  $effect(() => {
+    const id = tasks.activeId;
+    if (id !== lastShown) { lastShown = id; shouldAutoscroll = true; }
+  });
+
   function badge(t: Task) {
     switch (t.status) {
-      case "running":   return { text: "running", cls: "text-warn" };
-      case "success":   return { text: "completed", cls: "text-ok" };
-      case "failed":    return { text: `failed${t.exitCode !== null ? ` (${t.exitCode})` : ""}`, cls: "text-err" };
-      case "cancelled": return { text: "cancelled", cls: "text-muted" };
+      case "running":   return { text: "Running", cls: "text-warn" };
+      case "success":   return { text: "Finished", cls: "text-ok" };
+      case "failed":    return { text: `Failed${t.exitCode !== null ? ` (exit code ${t.exitCode})` : ""}`, cls: "text-err" };
+      case "cancelled": return { text: "Stopped", cls: "text-muted" };
     }
   }
 </script>
@@ -50,18 +69,22 @@
       <div class="px-5 pt-3 text-xs text-muted">{t.description}</div>
     {/if}
     {#if t.bishopError}
-      <ErrorBanner error={t.bishopError} />
+      <ErrorBanner error={t.bishopError} onRetry={retryFor(t)} />
     {/if}
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <div
       bind:this={viewport}
       onscroll={onScroll}
-      class="font-mono text-[11px] leading-[18px] px-5 py-3"
+      class="font-mono text-[11px] leading-[18px] px-5 py-3 overflow-auto h-[50vh] min-h-[200px]"
+      role="log"
+      aria-label="{t.title} output"
+      tabindex="0"
     >
       {#each t.lines as line, i (i)}
         <div class="whitespace-pre-wrap">{clean(line)}</div>
       {:else}
         <div class="text-muted">
-          {t.status === "running" ? "starting…" : "no output"}
+          {t.status === "running" ? "Starting…" : "No output."}
         </div>
       {/each}
     </div>
@@ -72,7 +95,7 @@
           Minimize
         </Button>
         <Button size="sm" variant="destructive" onclick={() => tasks.cancel(t.id)}>
-          Cancel
+          Stop
         </Button>
       {:else}
         <Button size="sm" variant="ghost" onclick={() => tasks.dismiss(t.id)}>

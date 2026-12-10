@@ -7,6 +7,7 @@ pub mod history;
 pub mod check;
 pub mod terminal;
 pub mod metrics;
+pub mod monitor;
 pub mod onepassword;
 pub mod init_project;
 pub mod step;

@@ -46,6 +46,16 @@ pub fn match_error(text: &str) -> Option<BishopError> {
     None
 }
 
+/// Match a deploy/step log. The failure that ended the run is near the end,
+/// while earlier lines can contain harmless errors (retries, warnings), so
+/// try the last 50 lines first and only then the whole log.
+pub fn match_log_error(log: &str) -> Option<BishopError> {
+    let tail = tail_lines(log, 50);
+    match_error(&tail).or_else(|| {
+        if tail.len() < log.len() { match_error(log) } else { None }
+    })
+}
+
 struct CatalogEntry {
     code: &'static str,
     pattern: Lazy<Regex>,
@@ -119,6 +129,14 @@ macro_rules! entry {
 /// The catalog. Narrower patterns first. Every entry should have a hint —
 /// the whole point is "here's what to do about it".
 static CATALOG: Lazy<Vec<CatalogEntry>> = Lazy::new(|| vec![
+    // First: when deploy prints this, it's the reason the run failed, even if
+    // the app's log tail printed after it mentions other errors.
+    entry! {
+        code: "APP_UNHEALTHY",
+        pattern: r"Health check failed: \S+ \(\w[\w ]*\) did not answer",
+        message: "The new version started, but it isn't answering its health check.",
+        hint: "Read the app's log lines in the output above — they usually say why it crashed or isn't ready. If the app is fine, the health check settings may be wrong: by default Bishop expects the page /health to contain the word \"ok\". Change it under Advanced config when setting up the environment, or in .deploy/config (HEALTH_PATH, HEALTH_MATCH).",
+    },
     entry! {
         code: "SSH_PERMISSION_DENIED",
         pattern: r"(?i)Permission denied \(publickey",
@@ -135,8 +153,8 @@ static CATALOG: Lazy<Vec<CatalogEntry>> = Lazy::new(|| vec![
     entry! {
         code: "DOCKER_NOT_INSTALLED",
         pattern: r"(?i)(docker: command not found|bash: docker: command not found|command not found: docker)",
-        message: "Docker isn't installed on the server.",
-        hint: "Run `setup-server` first — it installs Docker, Traefik, and the shared Postgres/Redis stack.",
+        message: "Docker wasn't found.",
+        hint: "If this happened while building the image, Docker isn't installed or running on this Mac: install and open Docker Desktop or OrbStack, then deploy again. If it happened on the server, run setup-server, which installs Docker, Traefik and the shared Postgres/Redis stack.",
         action: { label: "Run setup-server", kind: "run_step", payload: "setup-server" },
     },
     entry! {
@@ -186,3 +204,36 @@ static CATALOG: Lazy<Vec<CatalogEntry>> = Lazy::new(|| vec![
         hint: "Usually means a required env var isn't set on the server, or a template left a placeholder. Check the line number in the output above — it'll tell you which variable. If it's `$6` or similar, that's a missing positional arg, usually from the setup-server invocation.",
     },
 ]);
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+
+    #[test]
+    fn log_matching_prefers_the_tail() {
+        let mut log = String::from("bind: address already in use (retrying)\n");
+        for i in 0..100 { log.push_str(&format!("step {}\n", i)); }
+        log.push_str("no space left on device\n");
+        assert_eq!(match_log_error(&log).unwrap().code, "DISK_FULL");
+        // Falls back to the whole log when the tail has nothing.
+        let mut log2 = String::from("no space left on device\n");
+        for i in 0..100 { log2.push_str(&format!("step {}\n", i)); }
+        assert_eq!(match_log_error(&log2).unwrap().code, "DISK_FULL");
+    }
+
+    #[test]
+    fn matches_raw_ssh_stderr() {
+        let raw = "deploy@1.2.3.4: Permission denied (publickey,password).";
+        assert_eq!(match_error(raw).unwrap().code, "SSH_PERMISSION_DENIED");
+        let raw = "ssh: Could not resolve hostname nope.invalid: nodename nor servname provided";
+        assert_eq!(match_error(raw).unwrap().code, "SSH_HOST_UNREACHABLE");
+    }
+
+    #[test]
+    fn matches_unhealthy_deploy_before_errors_in_app_logs() {
+        let log = "Pulling ghcr.io/a/b:staging...\n\
+                   Health check failed: myapp-app (restarting) did not answer /health with 'ok' within 60s.\n\
+                   --- Last 30 lines of myapp-app logs ---\n  Error: address already in use";
+        assert_eq!(match_error(log).unwrap().code, "APP_UNHEALTHY");
+    }
+}

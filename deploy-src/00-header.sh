@@ -15,6 +15,7 @@
 #   logs <env>                        Tail app logs
 #   status <env>                      Show running containers
 #   ssh <env>                         Open SSH session to server
+#   help                              Full list (./deploy --help)
 #
 # Remote format (.deploy/remotes/<env>):
 #   user@host:app-name.domain

@@ -1,17 +1,19 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { api } from "../api";
   import type { DeployRow } from "../types";
-  import Modal from "./Modal.svelte";
   import Skeleton from "./ui/Skeleton.svelte";
   import Button from "./ui/Button.svelte";
   import { dashActions } from "../stores.svelte";
+  import { explainError } from "../errors";
 
   interface Props {
     projectPath: string;
     env: string;
-    onClose: () => void;
+    /// Changes when the newest deploy starts or finishes, so the list reloads.
+    revision?: string;
   }
-  let { projectPath, env, onClose }: Props = $props();
+  let { projectPath, env, revision = "" }: Props = $props();
 
   let rows = $state<DeployRow[]>([]);
   let loading = $state(true);
@@ -21,12 +23,14 @@
   let logLoading = $state(false);
 
   async function load() {
-    loading = true;
+    loading = rows.length === 0;
     try {
       rows = await api.listDeploys(projectPath, env);
       error = null;
+      // Open the newest run's log so the tab never starts blank.
+      if (selectedId === null && rows.length > 0) void viewLog(rows[0].id);
     } catch (e) {
-      error = String(e);
+      error = explainError(e).message;
     } finally {
       loading = false;
     }
@@ -39,7 +43,7 @@
     try {
       selectedLog = (await api.getDeployLog(id)) ?? "(empty)";
     } catch (e) {
-      selectedLog = `[error: ${e}]`;
+      selectedLog = `Couldn't load this log. ${explainError(e).message}`;
     } finally {
       logLoading = false;
     }
@@ -61,20 +65,34 @@
   function badgeCls(status: string) {
     if (status === "success") return "text-ok";
     if (status === "failed") return "text-err";
-    if (status === "running") return "text-warn";
+    if (status === "running" || status === "interrupted") return "text-warn";
     return "text-muted";
+  }
+
+  /// Plain-language label for a stored status. "interrupted" means Bishop was
+  /// closed (or crashed) while the deploy was running, so the result is unknown.
+  function statusLabel(status: string) {
+    if (status === "success") return "Succeeded";
+    if (status === "failed") return "Failed";
+    if (status === "running") return "Running";
+    if (status === "interrupted") return "Interrupted";
+    return status;
   }
 
   // Strip ANSI escapes from historical logs, same as DeployModal.
   const ansiRe = /\x1b\[[0-9;]*m/g;
   function clean(s: string | null) { return (s ?? "").replace(ansiRe, ""); }
 
-  $effect(() => { load(); });
+  // Only the props should re-run this; load() reads and writes `rows`, so it
+  // runs untracked or it would retrigger itself forever.
+  $effect(() => {
+    void projectPath; void env; void revision;
+    untrack(load);
+  });
 </script>
 
-<Modal title="Deploy history — {env}" wide {onClose}>
-  <div class="flex h-[65vh]">
-    <div class="w-1/2 overflow-auto border-r border-border">
+<div class="flex-1 min-h-0 flex border border-border rounded-lg bg-card overflow-hidden">
+    <div class="w-2/5 min-w-[240px] overflow-auto border-r border-border">
       {#if loading}
         <div class="divide-y divide-border" aria-busy="true" aria-label="Loading deploy history">
           {#each Array(4) as _, i (i)}
@@ -90,7 +108,10 @@
           {/each}
         </div>
       {:else if error}
-        <div class="p-5 text-xs text-err font-mono">{error}</div>
+        <div class="p-5 text-xs text-err" role="alert">
+          Couldn't load the deploy history. {error}
+          <div class="mt-2"><Button size="sm" variant="outline" onclick={load}>Try again</Button></div>
+        </div>
       {:else if rows.length === 0}
         <div class="flex flex-col items-center text-center p-8 gap-3">
           <div class="w-10 h-10 rounded-lg border border-border bg-card flex items-center justify-center">
@@ -104,7 +125,7 @@
               Once you deploy this environment, every run will appear here with its logs.
             </p>
           </div>
-          <Button size="sm" onclick={() => { onClose(); dashActions.deploy(); }}>
+          <Button size="sm" onclick={() => dashActions.deploy()}>
             Deploy {env}
           </Button>
         </div>
@@ -118,20 +139,22 @@
               <span class="text-sm font-medium">{fmtTime(row.started_at)}</span>
               <span class="text-[11px] flex items-center gap-1.5 {badgeCls(row.status)}">
                 <span class="w-1.5 h-1.5 rounded-full bg-current"></span>
-                {row.status}
+                {statusLabel(row.status)}
               </span>
             </div>
             <div class="text-[11px] text-muted flex gap-3 mt-1">
               <span>{duration(row)}</span>
-              {#if row.exit_code !== null && row.exit_code !== 0}
-                <span class="text-err">exit {row.exit_code}</span>
+              {#if row.status === "interrupted"}
+                <span>Bishop closed before it finished, so the result isn't known.</span>
+              {:else if row.exit_code !== null && row.exit_code !== 0}
+                <span class="text-err">exit code {row.exit_code}</span>
               {/if}
             </div>
           </button>
         {/each}
       {/if}
     </div>
-    <div class="w-1/2 overflow-auto">
+    <div class="flex-1 min-w-0 overflow-auto">
       {#if selectedId === null}
         <div class="p-5 text-xs text-muted">Select a deploy to view its log.</div>
       {:else if logLoading}
@@ -140,5 +163,4 @@
         <pre class="font-mono text-[11px] leading-[18px] px-4 py-3 whitespace-pre-wrap break-words">{clean(selectedLog)}</pre>
       {/if}
     </div>
-  </div>
-</Modal>
+</div>

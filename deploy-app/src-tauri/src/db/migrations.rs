@@ -36,6 +36,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "deploys_actor_id",
         run: deploys_actor_id,
     },
+    Migration {
+        version: 3,
+        name: "metric_samples",
+        run: metric_samples,
+    },
 ];
 
 pub fn run(conn: &Connection) -> Result<()> {
@@ -47,13 +52,15 @@ pub fn run(conn: &Connection) -> Result<()> {
          );",
     )?;
 
+    // A failed read must not be mistaken for "nothing applied": that would
+    // re-run every migration against an existing schema.
     let applied: u32 = conn
         .query_row(
             "SELECT COALESCE(MAX(version), 0) FROM schema_version",
             [],
             |r| r.get(0),
         )
-        .unwrap_or(0);
+        .context("couldn't read schema_version")?;
 
     for m in MIGRATIONS {
         if m.version <= applied { continue; }
@@ -63,22 +70,26 @@ pub fn run(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Apply one migration in a transaction. Any failure — in the body, in
+/// recording the version, or in COMMIT — rolls back, so the connection is
+/// never left inside an open transaction.
 fn apply_one(conn: &Connection, m: &Migration) -> Result<()> {
     conn.execute_batch("BEGIN")?;
-    match (m.run)(conn) {
-        Ok(()) => {
-            conn.execute(
-                "INSERT INTO schema_version (version, name) VALUES (?1, ?2)",
-                rusqlite::params![m.version, m.name],
-            )?;
-            conn.execute_batch("COMMIT")?;
-            Ok(())
-        }
-        Err(e) => {
+    let res = (|| -> rusqlite::Result<()> {
+        (m.run)(conn)?;
+        conn.execute(
+            "INSERT INTO schema_version (version, name) VALUES (?1, ?2)",
+            rusqlite::params![m.version, m.name],
+        )?;
+        conn.execute_batch("COMMIT")
+    })();
+    if let Err(e) = res {
+        if !conn.is_autocommit() {
             let _ = conn.execute_batch("ROLLBACK");
-            Err(anyhow::anyhow!(e))
         }
+        return Err(anyhow::anyhow!(e));
     }
+    Ok(())
 }
 
 /// SQLite lacks `ADD COLUMN IF NOT EXISTS`. This makes column-adding
@@ -133,6 +144,28 @@ fn deploys_actor_id(conn: &Connection) -> rusqlite::Result<()> {
     add_column_if_missing(conn, "deploys", "actor_id", "TEXT")
 }
 
+/// Monitoring readings, one row per server (container = '') or container
+/// per minute. Kept for 24 hours; see `Db::record_samples`.
+fn metric_samples(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS metric_samples (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            at TEXT NOT NULL,
+            server TEXT NOT NULL,
+            container TEXT NOT NULL DEFAULT '',
+            cpu_pct REAL,
+            mem_pct REAL,
+            mem_bytes REAL,
+            disk_pct REAL
+        );
+        CREATE INDEX IF NOT EXISTS metric_samples_series
+            ON metric_samples(server, container, at);
+        CREATE INDEX IF NOT EXISTS metric_samples_at ON metric_samples(at);
+        "#,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,6 +182,42 @@ mod tests {
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, MIGRATIONS.last().unwrap().version);
+    }
+
+    #[test]
+    fn failed_migration_rolls_back_and_leaves_no_transaction() {
+        fn broken(conn: &Connection) -> rusqlite::Result<()> {
+            conn.execute_batch("CREATE TABLE half_done (x INTEGER);")?;
+            conn.execute_batch("THIS IS NOT SQL")
+        }
+        let c = mem_conn();
+        run(&c).unwrap();
+        let m = Migration { version: 999, name: "broken", run: broken };
+        assert!(apply_one(&c, &m).is_err());
+        assert!(c.is_autocommit(), "transaction left open");
+        let exists: bool = c
+            .query_row("SELECT 1 FROM sqlite_master WHERE name='half_done'", [], |_| Ok(true))
+            .unwrap_or(false);
+        assert!(!exists, "partial migration was kept");
+        let v: u32 = c.query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, MIGRATIONS.last().unwrap().version);
+    }
+
+    #[test]
+    fn failed_version_insert_rolls_back() {
+        fn ok(conn: &Connection) -> rusqlite::Result<()> {
+            conn.execute_batch("CREATE TABLE made_it (x INTEGER);")
+        }
+        let c = mem_conn();
+        run(&c).unwrap();
+        // Version 1 is already recorded: the INSERT fails on the primary key.
+        let m = Migration { version: 1, name: "dup", run: ok };
+        assert!(apply_one(&c, &m).is_err());
+        assert!(c.is_autocommit());
+        let exists: bool = c
+            .query_row("SELECT 1 FROM sqlite_master WHERE name='made_it'", [], |_| Ok(true))
+            .unwrap_or(false);
+        assert!(!exists);
     }
 
     #[test]

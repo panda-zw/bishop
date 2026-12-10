@@ -15,6 +15,7 @@
 #   logs <env>                        Tail app logs
 #   status <env>                      Show running containers
 #   ssh <env>                         Open SSH session to server
+#   help                              Full list (./deploy --help)
 #
 # Remote format (.deploy/remotes/<env>):
 #   user@host:app-name.domain
@@ -62,50 +63,180 @@ DATA_DIRS=""
 AUTO_SECRETS=""
 DOMAIN_TEMPLATES=""
 
-if [ -f "$CONFIG_FILE" ]; then
+# Quote a value for writing into .deploy/config (sourced as bash): single
+# quotes keep `${DOMAIN}`, `$` and backticks literal.
+sh_quote() {
+  local s=${1//\'/\'\\\'\'}
+  printf "'%s'" "$s"
+}
+
+# Format a value for an app .env file, which docker compose reads as data
+# (never as shell). Plain values are written as they are. Compose would
+# expand `$VAR` and drop a ` #comment` in unquoted values, so values with
+# `$` or `#`, or with spaces at either end, are single-quoted, which compose
+# keeps literal (a value that itself contains `'` is left as is).
+dotenv_value() {
+  local v="$1"
+  case "$v" in
+    *\'*) ;;
+    *'$'*|*'#'*|' '*|*' ') v="'${v}'" ;;
+  esac
+  printf '%s' "$v"
+}
+
+load_config() {
+  [ -f "$CONFIG_FILE" ] || return 0
+  # Older configs wrote DOMAIN_TEMPLATES in double quotes, so `${DOMAIN}`
+  # expands while sourcing (and aborts under `set -u`). Define it as its own
+  # literal placeholder for the duration of the source.
+  local DOMAIN='${DOMAIN}'
   set -a; source "$CONFIG_FILE"; set +a
-fi
+}
+
+load_config
 # ---------------------------------------------------------------------------
 # Input cache — remembers values between runs
 # ---------------------------------------------------------------------------
 
-cache_get() {
-  local key="$1"
-  local cache_file="${CACHE_DIR}/${ENV_NAME:-_global}"
-  if [ -f "$cache_file" ]; then
-    grep "^${key}=" "$cache_file" 2>/dev/null | head -1 | cut -d'=' -f2-
+# Path of the cache file for the current environment. Refuses environment
+# names that could point outside .deploy/cache (e.g. ../x).
+cache_file_path() {
+  local env="${ENV_NAME:-_global}"
+  if [ "$env" != "_global" ] && ! valid_env_name "$env"; then
+    echo -e "${RED}[ERROR]${NC} Invalid environment name '${env}'" >&2
+    return 1
+  fi
+  printf '%s' "${CACHE_DIR}/${env}"
+}
+
+# Keys whose values are secrets: typed without echo, never written to the
+# cache and never printed back.
+is_secret_key() {
+  case "$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')" in
+    *PASSWORD*|*SECRET*|*TOKEN*|*KEY*) return 0 ;;
+  esac
+  return 1
+}
+
+# The cache is private to this user and kept out of git: .deploy/ is usually
+# committed, so .deploy/.gitignore excludes cache/.
+cache_prepare_dir() {
+  mkdir -p "$CACHE_DIR"
+  chmod 700 "$CACHE_DIR" 2>/dev/null || true
+  local gitignore
+  gitignore="$(dirname "$CACHE_DIR")/.gitignore"
+  if ! grep -qxF 'cache/' "$gitignore" 2>/dev/null; then
+    if [ ! -f "$gitignore" ]; then
+      echo "# Written by ./deploy: answers remembered between runs stay on this machine" > "$gitignore"
+    fi
+    echo "cache/" >> "$gitignore"
   fi
 }
 
+cache_get() {
+  local key="$1"
+  local cache_file
+  cache_file=$(cache_file_path) || return 0
+  if [ -f "$cache_file" ]; then
+    chmod 600 "$cache_file" 2>/dev/null || true
+    # `|| true`: a key that isn't cached yet is not an error (pipefail + set -e
+    # would otherwise abort the caller).
+    grep "^${key}=" "$cache_file" 2>/dev/null | head -1 | cut -d'=' -f2- || true
+  fi
+}
+
+# Remember a value for next time. Secret keys are not stored; setting one
+# removes any copy an older version of this script left behind.
 cache_set() {
   local key="$1"
   local value="$2"
-  local cache_file="${CACHE_DIR}/${ENV_NAME:-_global}"
-  mkdir -p "$CACHE_DIR"
-  # Remove old entry, append new
-  if [ -f "$cache_file" ]; then
-    grep -v "^${key}=" "$cache_file" > "${cache_file}.tmp" 2>/dev/null || true
-    mv "${cache_file}.tmp" "$cache_file"
-  fi
-  echo "${key}=${value}" >> "$cache_file"
+  local cache_file
+  cache_file=$(cache_file_path) || return 0
+  cache_prepare_dir
+  local tmp="${cache_file}.tmp"
+  (
+    umask 077
+    if [ -f "$cache_file" ]; then
+      grep -v "^${key}=" "$cache_file" > "$tmp" 2>/dev/null || true
+    else
+      : > "$tmp"
+    fi
+    if ! is_secret_key "$key"; then
+      printf '%s=%s\n' "$key" "$value" >> "$tmp"
+    fi
+  )
+  mv "$tmp" "$cache_file"
+  chmod 600 "$cache_file"
 }
 
 # ---------------------------------------------------------------------------
 # Interactive prompt helpers
 # ---------------------------------------------------------------------------
 
-prompt_default() {
-  local prompt="$1"
-  local default="${2:-}"
-  local result
+# Bishop runs this script with stdin at /dev/null, and so does any CI job, so
+# every prompt must cope with end of input: optional prompts fall back to
+# their default, required ones stop with an error instead of looping forever,
+# and confirm answers no.
 
+# DEPLOY_ENV_<KEY>=value answers the prompt for KEY without asking.
+env_override() {
+  case "$1" in
+    ""|[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_]*) return 0 ;;
+    *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_]*) return 0 ;;
+  esac
+  local var="DEPLOY_ENV_$1"
+  printf '%s' "${!var:-}"
+}
+
+# Stop because a required answer can't be read. Prints to stderr: prompts
+# run inside $(...), where stdout is the answer.
+# Usage: no_input [key] [what]
+no_input() {
+  local key="${1:-}" what="${2:-}"
+  local msg="No input available"
+  [ -n "$what" ] && msg="${msg} for \"${what}\""
+  msg="${msg}. Run this in a terminal"
+  [ -n "$key" ] && msg="${msg}, or pass the value as DEPLOY_ENV_${key}=<value>"
+  echo -e "${RED}[ERROR]${NC} ${msg}." >&2
+  exit 1
+}
+
+# Ask once. Prints the answer, or the default when the answer is empty.
+# Returns 1 when there is no input at all (end of stdin).
+# With "secret", input isn't echoed and a default shows as [saved].
+# Usage: _prompt <text> [default] [secret]
+_prompt() {
+  local text="$1" default="${2:-}" secret="${3:-}" result="" rc=0
+  local label="${CYAN}[?]${NC} ${text}"
   if [ -n "$default" ]; then
-    read -rp "$(echo -e "${CYAN}[?]${NC} ${prompt} [${default}]: ")" result
-    echo "${result:-$default}"
-  else
-    read -rp "$(echo -e "${CYAN}[?]${NC} ${prompt}: ")" result
-    echo "$result"
+    if [ -n "$secret" ]; then
+      label="${label} [saved]"
+    else
+      label="${label} [${default}]"
+    fi
   fi
+  if [ -n "$secret" ]; then
+    read -rsp "$(echo -e "${label}: ")" result || rc=$?
+    # The newline the user typed wasn't echoed either.
+    if [ -t 0 ]; then echo "" >&2; fi
+  else
+    read -rp "$(echo -e "${label}: ")" result || rc=$?
+  fi
+  if [ "$rc" -ne 0 ] && [ -z "$result" ]; then
+    printf '%s\n' "$default"
+    return 1
+  fi
+  printf '%s\n' "${result:-$default}"
+}
+
+# Usage: prompt_default <text> [default] [secret]
+prompt_default() {
+  _prompt "$1" "${2:-}" "${3:-}" || true
+}
+
+# "secret" when KEY looks like a secret, else empty (for the prompt helpers).
+secret_flag() {
+  if is_secret_key "$1"; then echo secret; fi
 }
 
 # Prompt with cache — checks cache for previous value, saves result
@@ -113,27 +244,42 @@ prompt_cached() {
   local key="$1"
   local prompt="$2"
   local fallback="${3:-}"
+  local preset
+  preset=$(env_override "$key")
+  if [ -n "$preset" ]; then
+    cache_set "$key" "$preset"
+    printf '%s\n' "$preset"
+    return 0
+  fi
   local cached
   cached=$(cache_get "$key")
   local default="${cached:-$fallback}"
   local result
-  result=$(prompt_default "$prompt" "$default")
+  result=$(prompt_default "$prompt" "$default" "$(secret_flag "$key")")
   if [ -n "$result" ]; then
     cache_set "$key" "$result"
   fi
-  echo "$result"
+  printf '%s\n' "$result"
 }
 
+# Usage: prompt_required <text> [default] [key] [secret]
+# key names the DEPLOY_ENV_<key> variable in the error on end of input.
 prompt_required() {
   local prompt="$1"
+  local default="${2:-}"
+  local key="${3:-}"
+  local secret="${4:-}"
   local result=""
   while [ -z "$result" ]; do
-    result=$(prompt_default "$prompt" "${2:-}")
+    # At end of input the default (if any) is the answer.
+    if ! result=$(_prompt "$prompt" "$default" "$secret"); then
+      [ -n "$result" ] || no_input "$key" "$prompt"
+    fi
     if [ -z "$result" ]; then
       echo -e "${RED}  This field is required${NC}" >&2
     fi
   done
-  echo "$result"
+  printf '%s\n' "$result"
 }
 
 # Prompt required with cache
@@ -141,23 +287,24 @@ prompt_required_cached() {
   local key="$1"
   local prompt="$2"
   local fallback="${3:-}"
-  local cached
-  cached=$(cache_get "$key")
-  local default="${cached:-$fallback}"
-  local result=""
-  while [ -z "$result" ]; do
-    result=$(prompt_default "$prompt" "$default")
-    if [ -z "$result" ]; then
-      echo -e "${RED}  This field is required${NC}" >&2
-    fi
-  done
+  local result
+  result=$(env_override "$key")
+  if [ -z "$result" ]; then
+    local cached
+    cached=$(cache_get "$key")
+    result=$(prompt_required "$prompt" "${cached:-$fallback}" "$key" "$(secret_flag "$key")") || exit 1
+  fi
   cache_set "$key" "$result"
-  echo "$result"
+  printf '%s\n' "$result"
 }
 
+# y/n question. No input (end of stdin) counts as no.
 confirm() {
-  local result
-  read -rp "$(echo -e "${CYAN}[?]${NC} ${1} (y/n): ")" result
+  local result=""
+  if ! read -rp "$(echo -e "${CYAN}[?]${NC} ${1} (y/n): ")" result && [ -z "$result" ]; then
+    echo -e "${YELLOW}[WARN]${NC} No input for \"${1}\", answering no." >&2
+    return 1
+  fi
   [ "$result" = "y" ] || [ "$result" = "Y" ]
 }
 
@@ -179,7 +326,11 @@ pick_option() {
 
   local choice
   while true; do
-    read -rp "$(echo -e "${CYAN}[?]${NC} Select (1-${#options[@]}): ")" choice
+    choice=""
+    if ! read -rp "$(echo -e "${CYAN}[?]${NC} Select (1-${#options[@]}): ")" choice && [ -z "$choice" ]; then
+      echo -e "${RED}[ERROR]${NC} No input available for \"${header}\". Run this in a terminal, or pass the command and environment as arguments: ./deploy <command> <environment> (see ./deploy --help)." >&2
+      exit 1
+    fi
     if [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le "${#options[@]}" ]; then
       MENU_RESULT="$choice"
       return 0
@@ -187,60 +338,78 @@ pick_option() {
     echo -e "${RED}  Invalid choice${NC}"
   done
 }
-
-# List remotes and let user pick one, or create new
-# Sets ENV_NAME and calls parse_remote
-pick_environment() {
-  local remotes=()
-  local remote_names=()
-
-  if [ -d "$REMOTES_DIR" ] && [ "$(ls -A "$REMOTES_DIR" 2>/dev/null)" ]; then
-    for f in "$REMOTES_DIR"/*; do
-      [ -f "$f" ] || continue
-      local name=$(basename "$f")
-      local content=$(cat "$f" | tr -d '[:space:]')
-      remote_names+=("$name")
-      remotes+=("${name}  →  ${content}")
-    done
-  fi
-
-  if [ ${#remotes[@]} -eq 0 ]; then
-    warn "No environments configured yet."
-    echo ""
-    info "Let's set one up."
-    COMMAND="init"
-    cmd_init
-    exit 0
-  fi
-
-  # Add "create new" option
-  remotes+=("Create new environment")
-
-  pick_option "Select environment" "${remotes[@]}"
-  local selected=$?
-
-  if [ "$selected" -gt "${#remote_names[@]}" ]; then
-    # Selected "Create new"
-    COMMAND="init"
-    cmd_init
-    exit 0
-  fi
-
-  ENV_NAME="${remote_names[$((selected - 1))]}"
-  parse_remote
-}
 # =============================================================================
 # Parse remote file into variables
 # =============================================================================
 
+# Environment names become file names (.deploy/remotes/<env>,
+# .deploy/cache/<env>) and image tags, so keep them to lowercase letters,
+# digits and hyphens. The case patterns spell the letters out: bracket ranges
+# like [a-z] depend on the locale.
+valid_env_name() {
+  case "$1" in
+    [abcdefghijklmnopqrstuvwxyz]*) ;;
+    *) return 1 ;;
+  esac
+  case "$1" in
+    *[!abcdefghijklmnopqrstuvwxyz0123456789-]*) return 1 ;;
+  esac
+  return 0
+}
+
+require_valid_env_name() {
+  valid_env_name "$1" \
+    || error "Invalid environment name '$1'. Use lowercase letters, digits and hyphens, starting with a letter (e.g. production, staging-2)."
+}
+
+# User, host, app name and domain go into ssh destinations and remote shell
+# commands. Only plain names are allowed: a leading '-' would be read as an
+# ssh option (e.g. -oProxyCommand=...), and quotes, spaces or '$' would run
+# as shell on the server.
+valid_remote_part() {
+  case "$1" in
+    ""|-*) return 1 ;;
+    *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]*) return 1 ;;
+  esac
+  return 0
+}
+
+# GitHub usernames: letters, digits and hyphens.
+require_valid_github_user() {
+  case "$1" in
+    ""|-*|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-]*)
+      error "Invalid GitHub username '$1'. It can only contain letters, digits and hyphens." ;;
+  esac
+}
+
+# .env keys handled by `env get/set`: ^[A-Z_][A-Z0-9_]*$
+require_valid_env_key() {
+  case "$1" in
+    ""|[!ABCDEFGHIJKLMNOPQRSTUVWXYZ_]*|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]*)
+      error "Invalid variable name '$1'. Use capital letters, digits and underscores, starting with a letter or underscore (e.g. API_URL)." ;;
+  esac
+}
+
+# Usage: require_valid_remote_part <label> <value> <where>
+require_valid_remote_part() {
+  valid_remote_part "$2" \
+    || error "Invalid ${1} '${2}' in ${3}. Only letters, digits, '.', '_' and '-' are allowed, and it can't start with '-'."
+}
+
 parse_remote() {
+  require_valid_env_name "$ENV_NAME"
   REMOTE_FILE="${REMOTES_DIR}/${ENV_NAME}"
 
   if [ ! -f "$REMOTE_FILE" ]; then
     error "Remote '${ENV_NAME}' not found. Run: ./deploy init"
   fi
 
-  REMOTE_RAW=$(cat "$REMOTE_FILE" | tr -d '[:space:]')
+  REMOTE_RAW=$(tr -d '[:space:]' < "$REMOTE_FILE")
+
+  case "$REMOTE_RAW" in
+    *@*:*) ;;
+    *) error "Remote '${ENV_NAME}' should look like user@host:app-name.domain (got '${REMOTE_RAW}'). Fix .deploy/remotes/${ENV_NAME}." ;;
+  esac
 
   SSH_PART="${REMOTE_RAW%%:*}"
   APP_PART="${REMOTE_RAW#*:}"
@@ -255,21 +424,129 @@ parse_remote() {
     APP_DOMAIN=""
   fi
 
+  local where=".deploy/remotes/${ENV_NAME}"
+  require_valid_remote_part "SSH user" "$SSH_USER" "$where"
+  require_valid_remote_part "SSH host" "$SSH_HOST" "$where"
+  require_valid_remote_part "app name" "$APP_NAME" "$where"
+  if [ -n "$APP_DOMAIN" ]; then
+    require_valid_remote_part "domain" "$APP_DOMAIN" "$where"
+  fi
+
   APP_DIR="/opt/apps/${APP_NAME}"
   DATA_DIR="/mnt/data/apps/${APP_NAME}"
+}
+
+# ---------------------------------------------------------------------------
+# GitHub repo + DNS helpers
+# ---------------------------------------------------------------------------
+
+# owner/repo of the project's GitHub `origin`, lowercased: GHCR only accepts
+# lowercase image names, so ghcr.io/Org/Repo is rejected. Prints nothing
+# when there is no origin. Returns 2 (printing nothing) when origin isn't a
+# github.com repository.
+github_repo() {
+  local url repo
+  url=$(git -C "$SCRIPT_DIR" remote get-url origin 2>/dev/null) || return 0
+  [ -n "$url" ] || return 0
+  case "$url" in
+    https://github.com/*|http://github.com/*) repo="${url#*://github.com/}" ;;
+    https://*@github.com/*) repo="${url#*@github.com/}" ;;
+    git@github.com:*) repo="${url#git@github.com:}" ;;
+    ssh://git@github.com/*) repo="${url#ssh://git@github.com/}" ;;
+    *) return 2 ;;
+  esac
+  repo="${repo%/}"
+  repo="${repo%.git}"
+  case "$repo" in
+    */*/*|/*|*/|"") return 2 ;;
+    *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/-]*) return 2 ;;
+    */*) ;;
+    *) return 2 ;;
+  esac
+  printf '%s' "$repo" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz'
+}
+
+# The origin URL for messages, without credentials embedded in it.
+github_origin_url() {
+  git -C "$SCRIPT_DIR" remote get-url origin 2>/dev/null | sed -E 's#//[^/@]*@#//#' || true
+}
+
+# Error for an origin that isn't on github.com.
+not_github_error() {
+  error "The git remote 'origin' ($(github_origin_url)) isn't a github.com repository. Images are pushed to GitHub Container Registry as ghcr.io/<owner>/<repo>, so origin must point at GitHub."
+}
+
+# Is $1 a dotted IPv4 address?
+is_ipv4() {
+  case "$1" in
+    ""|*[!0123456789.]*|.*|*.|*..*) return 1 ;;
+  esac
+  local dots="${1//[!.]/}"
+  [ "${#dots}" -eq 3 ]
+}
+
+# First IPv4 address $1 resolves to (CNAMEs skipped), or nothing. Returns 2
+# when dig isn't installed. `|| true`: no answer is not an error under
+# pipefail.
+resolve_ipv4() {
+  command -v dig >/dev/null 2>&1 || return 2
+  local ip
+  for ip in $(dig +short "$1" 2>/dev/null || true); do
+    if is_ipv4 "$ip"; then
+      printf '%s' "$ip"
+      return 0
+    fi
+  done
+  return 0
+}
+
+# IPv4 address of the SSH host: itself when it's already an address.
+ssh_host_ipv4() {
+  if is_ipv4 "$SSH_HOST"; then
+    printf '%s' "$SSH_HOST"
+  else
+    resolve_ipv4 "$SSH_HOST" || true
+  fi
 }
 
 # ---------------------------------------------------------------------------
 # SSH helpers
 # ---------------------------------------------------------------------------
 
+# Options for every non-interactive ssh/scp:
+# - BatchMode: fail instead of waiting for a password or passphrase nobody
+#   can type (Bishop runs this with no terminal).
+# - accept-new: trust a server's key the first time, but still refuse a key
+#   that changed.
+# - LogLevel=ERROR instead of -q: hides banners and "Permanently added"
+#   notices but keeps real errors such as "Permission denied (publickey)".
+SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR)
+
 remote() {
-  ssh -q -o ConnectTimeout=10 "${SSH_USER}@${SSH_HOST}" "$@"
+  ssh "${SSH_OPTS[@]}" -o ConnectTimeout=10 "${SSH_USER}@${SSH_HOST}" "$@"
 }
 
+# scp with the same options (-q only hides the progress meter).
+rscp() {
+  scp -q "${SSH_OPTS[@]}" "$@"
+}
+
+# Can we log in? Prints ssh's own error when not, then stops.
+ssh_ok() {
+  local err
+  if err=$(ssh "${SSH_OPTS[@]}" -o ConnectTimeout=5 "${SSH_USER}@${SSH_HOST}" "echo ok" 2>&1 >/dev/null); then
+    return 0
+  fi
+  SSH_ERROR="$err"
+  return 1
+}
+
+SSH_ERROR=""
 remote_check() {
-  ssh -q -o ConnectTimeout=5 "${SSH_USER}@${SSH_HOST}" "echo ok" > /dev/null 2>&1 \
-    || error "Cannot SSH to ${SSH_USER}@${SSH_HOST}. Check your SSH key and server."
+  if ! ssh_ok; then
+    [ -n "$SSH_ERROR" ] && printf '%s\n' "$SSH_ERROR" | sed 's/^/  ssh: /'
+    error "Cannot SSH to ${SSH_USER}@${SSH_HOST}. Check your SSH key and server."
+  fi
 }
 # ---------------------------------------------------------------------------
 # Project config setup wizard
@@ -291,6 +568,10 @@ cmd_setup_project() {
   echo ""
   local port
   port=$(prompt_default "App port" "${APP_PORT}")
+  # Written unquoted into .deploy/config, which is sourced as bash.
+  case "$port" in
+    ""|*[!0123456789]*) error "App port must be a number (got '${port}')." ;;
+  esac
 
   # --- Health check ---
   echo ""
@@ -349,7 +630,7 @@ cmd_setup_project() {
       | grep -v '^#' \
       | grep -v 'DB_PASSWORD\|REDIS_PASSWORD' \
       | cut -d'=' -f1 \
-      | tr '\n' ' ')
+      | tr '\n' ' ' || true)
     if [ -n "$suggested_secrets" ]; then
       info "Detected from .env.example: ${suggested_secrets}"
     fi
@@ -383,26 +664,26 @@ cmd_setup_project() {
 APP_PORT=${port}
 
 # Health check endpoint (relative to app root)
-HEALTH_PATH="${health}"
+HEALTH_PATH=$(sh_quote "$health")
 
 # Health check match string (grep pattern to verify healthy response)
-HEALTH_MATCH="${match}"
+HEALTH_MATCH=$(sh_quote "$match")
 
 # Extra containers to check (space-separated, besides \${APP_NAME}-app)
-EXTRA_CONTAINERS="${extra}"
+EXTRA_CONTAINERS=$(sh_quote "$extra")
 
 # Data directories to create (relative to /mnt/data/apps/\${APP_NAME}/)
-DATA_DIRS="${data}"
+DATA_DIRS=$(sh_quote "$data")
 
 # Secret keys to auto-generate in .env (space-separated)
-AUTO_SECRETS="${secrets}"
+AUTO_SECRETS=$(sh_quote "$secrets")
 
 # Domain-dependent values (KEY=template pairs, \${DOMAIN} is replaced)
-DOMAIN_TEMPLATES="${templates}"
+DOMAIN_TEMPLATES=$(sh_quote "$templates")
 EOF
 
   # Reload config
-  set -a; source "$CONFIG_FILE"; set +a
+  load_config
 
   # --- Docker setup ---
   echo ""
@@ -820,6 +1101,40 @@ EOF
 }
 
 
+usage() {
+  cat <<'USAGE'
+Usage:
+  ./deploy                          Interactive menu
+  ./deploy <environment>            Deploy to an environment
+  ./deploy <command> <environment>  Run a specific command
+
+Commands:
+  deploy <env>                      Build, push and deploy (same as ./deploy <env>)
+  init                              Full interactive setup (server + app + remote)
+  setup-project                     Configure .deploy/config (port, health check, ...)
+  setup-server <env>                Install shared infrastructure on the server
+  setup-app <env>                   Set up the app on the server (database, .env)
+  setup-github [env]                Log in to GitHub Container Registry
+  check <env>                       Check that the app and server are healthy
+  logs <env>                        Tail app logs
+  status <env>                      Show running containers
+  restart <env>                     Restart the app
+  ssh <env>                         Open an SSH session in the app folder
+  env <env> [list|get|set|edit|restart] [KEY]
+                                    View or change the app's .env on the server
+  help                              Show this help
+
+Environment names use lowercase letters, digits and hyphens (production,
+staging-2). Each one is described by .deploy/remotes/<env>:
+  user@host:app-name.domain
+
+Without a terminal (CI, Bishop), questions can be answered with
+environment variables:
+  DEPLOY_ENV_<KEY>=value            Answer the prompt or .env value for KEY
+                                    (e.g. DEPLOY_ENV_GHCR_TOKEN, DEPLOY_ENV_API_KEY)
+  ACME_EMAIL=you@example.org        Let's Encrypt email for setup-server
+USAGE
+}
 
 # ---------------------------------------------------------------------------
 # Parse arguments — interactive menu or direct commands
@@ -828,8 +1143,12 @@ EOF
 COMMAND="${1:-}"
 ENV_NAME="${2:-}"
 
-# Commands that need an environment
-ENV_COMMANDS="deploy setup-server setup-app logs status ssh"
+case "$COMMAND" in
+  help|--help|-h)
+    usage
+    exit 0
+    ;;
+esac
 
 # No arguments — full interactive USSD-style menu
 if [ -z "$COMMAND" ]; then
@@ -919,15 +1238,22 @@ if [ -z "$COMMAND" ]; then
 
 # With arguments — route directly
 else
+  if [ -n "$ENV_NAME" ]; then
+    require_valid_env_name "$ENV_NAME"
+  fi
   case "$COMMAND" in
     init|setup-github|setup-project) ;;
-    setup-server|setup-app|check|logs|status|ssh|env|restart)
+    deploy|setup-server|setup-app|check|logs|status|ssh|env|restart)
       if [ -z "$ENV_NAME" ]; then
         error "Missing environment. Usage: ./deploy ${COMMAND} <environment>"
       fi
       parse_remote
       ;;
     *)
+      # ./deploy <env> is short for ./deploy deploy <env>
+      if [ -n "$ENV_NAME" ]; then
+        error "Unknown command: ${COMMAND}. Run ./deploy --help for the list of commands."
+      fi
       ENV_NAME="$COMMAND"
       COMMAND="deploy"
       parse_remote
@@ -958,14 +1284,16 @@ cmd_init() {
 
   echo -e "${BOLD}1. Environment${NC}"
   echo ""
+  # The ENV_NAME answer lives in the global cache file.
+  ENV_NAME=""
   local cached_env=$(cache_get "ENV_NAME")
-  ENV_NAME=$(prompt_required "Environment name (e.g., production, staging)" "$cached_env")
-  cache_set "ENV_NAME" "$ENV_NAME"
+  local env_answer
+  env_answer=$(prompt_required "Environment name (e.g., production, staging)" "$cached_env")
 
-  # Validate
-  if ! echo "$ENV_NAME" | grep -qE '^[a-z][a-z0-9-]*$'; then
-    error "Environment name must be lowercase alphanumeric with hyphens"
-  fi
+  # Validate before it's used in any path
+  require_valid_env_name "$env_answer"
+  cache_set "ENV_NAME" "$env_answer"
+  ENV_NAME="$env_answer"
 
   REMOTE_FILE="${REMOTES_DIR}/${ENV_NAME}"
 
@@ -997,13 +1325,16 @@ cmd_init() {
   echo ""
   SSH_USER=$(prompt_cached "SSH_USER" "SSH user" "root")
   SSH_HOST=$(prompt_required_cached "SSH_HOST" "Server IP or hostname")
+  require_valid_remote_part "SSH user" "$SSH_USER" "your answer"
+  require_valid_remote_part "SSH host" "$SSH_HOST" "your answer"
 
   # Test SSH
   echo ""
   info "Testing SSH connection to ${SSH_USER}@${SSH_HOST}..."
-  if ssh -q -o ConnectTimeout=5 -o BatchMode=yes "${SSH_USER}@${SSH_HOST}" "echo ok" > /dev/null 2>&1; then
+  if ssh_ok; then
     info "SSH connection successful"
   else
+    [ -n "$SSH_ERROR" ] && printf '%s\n' "$SSH_ERROR" | sed 's/^/  ssh: /'
     warn "SSH connection failed. Make sure your key is set up."
     if ! confirm "Continue anyway?"; then
       exit 1
@@ -1028,6 +1359,10 @@ cmd_init() {
 
   APP_NAME=$(prompt_cached "APP_NAME" "App name" "$suggested_name")
   APP_NAME=$(echo "$APP_NAME" | tr '[:upper:]' '[:lower:]' | tr '_' '-')
+  case "$APP_NAME" in
+    *.*) error "App name can't contain '.' (it separates the app name from the domain)." ;;
+  esac
+  require_valid_remote_part "app name" "$APP_NAME" "your answer"
   cache_set "APP_NAME" "$APP_NAME"
 
   # -------------------------------------------------------------------------
@@ -1043,12 +1378,17 @@ cmd_init() {
   APP_DOMAIN=$(prompt_cached "APP_DOMAIN" "Domain (e.g., api.yourdomain.com)")
 
   if [ -n "$APP_DOMAIN" ]; then
+    require_valid_remote_part "domain" "$APP_DOMAIN" "your answer"
     # Check DNS
-    local resolved_ip=$(dig +short "$APP_DOMAIN" 2>/dev/null | head -1)
-    if [ "$resolved_ip" = "$SSH_HOST" ]; then
+    local resolved_ip="" dns_rc=0 host_ip
+    resolved_ip=$(resolve_ipv4 "$APP_DOMAIN") || dns_rc=$?
+    host_ip=$(ssh_host_ipv4)
+    if [ "$dns_rc" -eq 2 ]; then
+      warn "dig isn't installed, so the DNS check was skipped. Make sure ${APP_DOMAIN} points to ${SSH_HOST}."
+    elif [ -n "$resolved_ip" ] && [ "$resolved_ip" = "$host_ip" ]; then
       info "DNS verified: ${APP_DOMAIN} → ${SSH_HOST}"
     elif [ -n "$resolved_ip" ]; then
-      warn "DNS mismatch: ${APP_DOMAIN} → ${resolved_ip} (expected ${SSH_HOST})"
+      warn "DNS mismatch: ${APP_DOMAIN} → ${resolved_ip} (expected ${host_ip:-$SSH_HOST})"
       warn "SSL certificates won't work until DNS is correct"
     else
       warn "${APP_DOMAIN} does not resolve yet. SSL will work once DNS propagates."
@@ -1122,7 +1462,7 @@ cmd_init() {
   echo ""
 
   # Check if server is already set up
-  SHARED_EXISTS=$(ssh -q -o ConnectTimeout=5 "${SSH_USER}@${SSH_HOST}" "[ -f /opt/shared/.env ] && echo 'exists' || echo 'missing'" 2>/dev/null || echo "unreachable")
+  SHARED_EXISTS=$(ssh "${SSH_OPTS[@]}" -o ConnectTimeout=5 "${SSH_USER}@${SSH_HOST}" "[ -f /opt/shared/.env ] && echo 'exists' || echo 'missing'" 2>/dev/null || echo "unreachable")
 
   if [ "$SHARED_EXISTS" = "exists" ]; then
     info "Shared infrastructure already exists on server"
@@ -1170,31 +1510,76 @@ cmd_init() {
 
 cmd_setup_server_with_acme() {
   local acme_email="${1:-}"
+  case "$acme_email" in
+    "") ;;
+    *@example.com|*@example.org)
+      warn "Ignoring placeholder email ${acme_email}: Let's Encrypt rejects it."
+      acme_email="" ;;
+    *)
+      if ! printf '%s' "$acme_email" | grep -qE '^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$'; then
+        error "\"${acme_email}\" doesn't look like an email address."
+      fi ;;
+  esac
 
   info "Setting up server at ${SSH_HOST}..."
   remote_check
 
   info "Copying shared infrastructure files..."
-  scp -q -r "${DEPLOY_DIR}/shared" "${SSH_USER}@${SSH_HOST}:/tmp/shared-setup"
+  # A fresh private folder per run: a fixed /tmp/shared-setup left behind by
+  # a failed run made scp nest the new copy inside the stale one.
+  local setup_tmp
+  setup_tmp=$(remote "mktemp -d /tmp/shared-setup.XXXXXX") \
+    || error "Couldn't create a temporary folder on the server."
+  case "${setup_tmp#/tmp/shared-setup.}" in
+    "$setup_tmp"|""|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789]*)
+      error "Unexpected temporary folder on the server: ${setup_tmp}" ;;
+  esac
+  rscp -r "${DEPLOY_DIR}/shared" "${SSH_USER}@${SSH_HOST}:${setup_tmp}/shared"
 
-  remote ACME_EMAIL="$acme_email" bash <<'REMOTE_SCRIPT'
+  remote ACME_EMAIL="$acme_email" SETUP_TMP="$setup_tmp" bash <<'REMOTE_SCRIPT'
 set -euo pipefail
+trap 'rm -rf "$SETUP_TMP"' EXIT
+SETUP_DIR="${SETUP_TMP}/shared"
+
+# Nothing here may stop to ask: setup-server runs over plain ssh, often from
+# Bishop with no terminal at all.
+export DEBIAN_FRONTEND=noninteractive
+export NEEDRESTART_MODE=a
 
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
+RED='\033[0;31m'
 NC='\033[0m'
 info()  { echo -e "${GREEN}[INFO]${NC} $1"; }
 warn()  { echo -e "${YELLOW}[WARN]${NC} $1"; }
+fail()  { echo -e "${RED}[ERROR]${NC} $1"; exit 1; }
+
+apt_updated=""
+apt_install() {
+  if [ -z "$apt_updated" ]; then
+    apt-get update -qq
+    apt_updated=1
+  fi
+  apt-get install -y -qq "$@"
+}
 
 if ! command -v docker &> /dev/null; then
   info "Installing Docker..."
-  apt-get update -qq
+  command -v curl &> /dev/null || apt_install curl ca-certificates
   curl -fsSL https://get.docker.com | sh
   systemctl enable docker
   systemctl start docker
-  apt-get install -y -qq docker-compose-plugin
 else
   info "Docker already installed"
+fi
+
+# The get.docker.com script includes the compose plugin; distro Docker
+# packages often don't.
+if ! docker compose version &> /dev/null; then
+  info "Installing the docker compose plugin..."
+  apt_install docker-compose-plugin || apt_install docker-compose-v2 || true
+  docker compose version &> /dev/null \
+    || fail "docker compose isn't available on the server. Install the Docker Compose plugin (https://docs.docker.com/compose/install/linux/) and run setup-server again."
 fi
 
 info "Creating directory structure..."
@@ -1208,73 +1593,147 @@ info "Creating Docker networks..."
 docker network create proxy 2>/dev/null && info "Created 'proxy' network" || info "'proxy' network already exists"
 docker network create shared-db 2>/dev/null && info "Created 'shared-db' network" || info "'shared-db' network already exists"
 
-cp /tmp/shared-setup/docker-compose.yml /opt/shared/
-cp /tmp/shared-setup/init-databases.sh /opt/shared/
+cp "$SETUP_DIR/docker-compose.yml" /opt/shared/
+cp "$SETUP_DIR/init-databases.sh" /opt/shared/
 chmod +x /opt/shared/init-databases.sh
 mkdir -p /opt/shared/traefik
-cp /tmp/shared-setup/traefik/traefik.yml /opt/shared/traefik/
-rm -rf /tmp/shared-setup
+cp "$SETUP_DIR/traefik/traefik.yml" /opt/shared/traefik/
 
 touch /opt/shared/traefik/acme.json
 chmod 600 /opt/shared/traefik/acme.json
 
 if [ -f /opt/shared/.env ]; then
   warn "/opt/shared/.env already exists — keeping existing"
-  # Update ACME email if provided
+  # Update the ACME email only when a new one was given; an empty value
+  # never replaces a real one. (The caller validated the address.)
   if [ -n "${ACME_EMAIL:-}" ]; then
-    sed -i "s|^ACME_EMAIL=.*|ACME_EMAIL=${ACME_EMAIL}|" /opt/shared/.env
+    if grep -q '^ACME_EMAIL=' /opt/shared/.env; then
+      sed -i "s|^ACME_EMAIL=.*|ACME_EMAIL=${ACME_EMAIL}|" /opt/shared/.env
+    else
+      echo "ACME_EMAIL=${ACME_EMAIL}" >> /opt/shared/.env
+    fi
     info "Updated ACME_EMAIL"
   fi
 else
   info "Generating shared .env with random passwords..."
+  command -v openssl &> /dev/null || apt_install openssl
   PG_PASS=$(openssl rand -base64 32 | tr -d '/+=' | head -c 32)
   RD_PASS=$(openssl rand -base64 32 | tr -d '/+=' | head -c 32)
 
   cat > /opt/shared/.env <<EOF
 # Auto-generated by deploy.sh
-ACME_EMAIL=${ACME_EMAIL:-admin@example.com}
+ACME_EMAIL=${ACME_EMAIL:-}
 POSTGRES_ADMIN_USER=pgadmin
 POSTGRES_ADMIN_PASSWORD=${PG_PASS}
 REDIS_PASSWORD=${RD_PASS}
 EOF
   chmod 600 /opt/shared/.env
 
+  # Not printed: this output ends up in terminals, CI logs and Bishop's
+  # deploy history.
   echo ""
-  warn "IMPORTANT — save these credentials:"
-  echo "  Postgres admin: ${PG_PASS}"
-  echo "  Redis:          ${RD_PASS}"
+  info "Generated the Postgres admin and Redis passwords."
+  echo "  They're stored on the server in /opt/shared/.env (chmod 600)."
   echo ""
 fi
 
-if ! swapon --show | grep -q '/swapfile'; then
-  info "Setting up 4GB swap..."
-  fallocate -l 4G /swapfile
-  chmod 600 /swapfile
-  mkswap /swapfile
-  swapon /swapfile
-  grep -q '/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
-else
+# Swap is a nice-to-have: some VPS types (OpenVZ, LXC) don't allow it, and
+# fallocate doesn't work on every filesystem, so fall back to dd and carry
+# on without swap rather than fail the whole setup.
+make_swapfile() {
+  if [ ! -f /swapfile ]; then
+    fallocate -l 4G /swapfile 2>/dev/null \
+      || dd if=/dev/zero of=/swapfile bs=1M count=4096 status=none \
+      || return 1
+  fi
+  chmod 600 /swapfile && mkswap /swapfile >/dev/null && swapon /swapfile
+}
+# /proc/swaps rather than `swapon --show | grep -q`: under pipefail, grep
+# quitting early made the pipeline fail and swap was "missing" again.
+if [ -n "$(tail -n +2 /proc/swaps 2>/dev/null || true)" ]; then
   info "Swap already configured"
+else
+  info "Setting up 4GB swap..."
+  if make_swapfile; then
+    grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+  else
+    rm -f /swapfile
+    warn "Couldn't set up swap on this server; continuing without it"
+  fi
 fi
 
 if command -v ufw &> /dev/null; then
   info "Configuring firewall..."
-  ufw allow 22/tcp
-  ufw allow 80/tcp
-  ufw allow 443/tcp
+  # Allow the port sshd really listens on before enabling ufw, or a server
+  # with SSH on another port locks us out. The port of this very connection
+  # is the surest answer; sshd's own config and listeners add any others.
+  ssh_ports=""
+  add_ssh_port() {
+    case "$1" in
+      ""|*[!0-9]*) ;;
+      *) case " $ssh_ports " in *" $1 "*) ;; *) ssh_ports="${ssh_ports} $1" ;; esac ;;
+    esac
+  }
+  add_ssh_port "$(echo "${SSH_CONNECTION:-}" | awk '{print $4}')"
+  for p in $(sshd -T 2>/dev/null | awk '$1 == "port" {print $2}' || true); do add_ssh_port "$p"; done
+  for p in $(ss -tlnp 2>/dev/null | awk '/"sshd"/ {n = split($4, a, ":"); print a[n]}' || true); do add_ssh_port "$p"; done
+  [ -n "$ssh_ports" ] || ssh_ports=" 22"
+  for p in $ssh_ports; do
+    ufw allow "${p}/tcp" >/dev/null
+    info "Firewall: allowed SSH on port ${p}"
+  done
+  ufw allow 80/tcp >/dev/null
+  ufw allow 443/tcp >/dev/null
   ufw --force enable
 fi
 
-if ! dpkg -l 2>/dev/null | grep -q unattended-upgrades; then
-  info "Enabling automatic security updates..."
-  apt-get install -y -qq unattended-upgrades
-  dpkg-reconfigure -plow unattended-upgrades
+uu_installed_now=""
+if ! dpkg -s unattended-upgrades &> /dev/null; then
+  apt_install unattended-upgrades
+  uu_installed_now=1
 fi
+# Written directly: `dpkg-reconfigure -plow unattended-upgrades` asks a
+# question and hangs without a terminal. An existing config is left alone
+# unless the package was only just installed.
+if [ -n "$uu_installed_now" ] || [ ! -f /etc/apt/apt.conf.d/20auto-upgrades ]; then
+  info "Enabling automatic security updates..."
+  printf '%s\n' 'APT::Periodic::Update-Package-Lists "1";' 'APT::Periodic::Unattended-Upgrade "1";' \
+    > /etc/apt/apt.conf.d/20auto-upgrades
+fi
+
+# Let's Encrypt rejects placeholder addresses like admin@example.com, so the
+# email in traefik.yml comes from /opt/shared/.env, and the line is left out
+# when there is none (an account without a contact address is allowed).
+stored_email=$(grep '^ACME_EMAIL=' /opt/shared/.env | head -1 | cut -d= -f2- || true)
+case "$stored_email" in *@example.com|*@example.org) stored_email="" ;; esac
+traefik_yml=/opt/shared/traefik/traefik.yml
+before=$(grep -E '^[[:space:]]*#?[[:space:]]*email:' "$traefik_yml" || true)
+EMAIL="$stored_email" awk '
+  /^[[:space:]]*#?[[:space:]]*email:/ {
+    match($0, /^[[:space:]]*/); pad = substr($0, 1, RLENGTH)
+    if (ENVIRON["EMAIL"] != "") print pad "email: " ENVIRON["EMAIL"]
+    else print pad "# email: (none set; run setup-server with an email to get expiry notices)"
+    next
+  }
+  { print }' "$traefik_yml" > "${traefik_yml}.tmp" && mv "${traefik_yml}.tmp" "$traefik_yml"
+after=$(grep -E '^[[:space:]]*#?[[:space:]]*email:' "$traefik_yml" || true)
 
 info "Starting shared infrastructure..."
 cd /opt/shared
-set -a; source .env; set +a
+# docker compose reads .env from this folder itself. It isn't sourced: it's
+# data, and a value with $(...) or backticks would run as root. The two
+# values the readiness checks need are read as plain text.
+env_value() {
+  sed -n "s/^$1=//p" .env | head -1 | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/"
+}
+POSTGRES_ADMIN_USER=$(env_value POSTGRES_ADMIN_USER)
+REDIS_PASSWORD=$(env_value REDIS_PASSWORD)
+export POSTGRES_ADMIN_USER REDIS_PASSWORD
 docker compose up -d
+if [ "$before" != "$after" ] && docker ps --format '{{.Names}}' | grep -qx traefik; then
+  info "Restarting Traefik to apply the certificate email"
+  docker restart traefik >/dev/null
+fi
 
 info "Waiting for Postgres..."
 timeout 30 bash -c 'until docker exec shared-postgres pg_isready -U "$POSTGRES_ADMIN_USER" 2>/dev/null; do sleep 2; done' \
@@ -1290,9 +1749,14 @@ REMOTE_SCRIPT
 }
 
 cmd_setup_server() {
-  # When called standalone, ask for ACME email
-  echo ""
-  local acme_email=$(prompt_default "ACME email for SSL certificates" "admin@example.com")
+  # Email for Let's Encrypt expiry notices: ACME_EMAIL from the environment
+  # (how Bishop passes it), else the cached answer, else ask. It's optional:
+  # empty keeps whatever the server already has.
+  local acme_email="${ACME_EMAIL:-}"
+  if [ -z "$acme_email" ]; then
+    echo ""
+    acme_email=$(prompt_cached "ACME_EMAIL" "Email for SSL certificate notices (optional, Enter to skip)" "")
+  fi
   cmd_setup_server_with_acme "$acme_email"
 }
 
@@ -1335,14 +1799,34 @@ cmd_setup_app() {
 
   info "Using template: ${env_example}"
 
-  local db_pass=$(openssl rand -base64 32 | tr -d '/+=' | head -c 32)
   local db_user="${APP_NAME//-/_}"
   local db_name="${APP_NAME//-/_}"
+  local app_name_upper
+  app_name_upper=$(echo "$APP_NAME" | tr '[:lower:]' '[:upper:]' | tr '-' '_')
+
+  # Re-running setup-app must keep the database password the app already
+  # uses: reuse it from the app's .env (or the shared .env) when it's there.
+  # The role's password is set to db_pass below either way, so the two can't
+  # drift apart.
+  local db_pass=""
+  db_pass=$(remote "{ grep -h '^DB_PASSWORD=' ${APP_DIR}/.env; grep -h '^${app_name_upper}_DB_PASSWORD=' /opt/shared/.env; } 2>/dev/null | head -1 | cut -d= -f2- | tr -d \"\\\"'\"" || true)
+  if ! printf '%s' "$db_pass" | grep -qE '^[A-Za-z0-9_-]{16,}$'; then
+    db_pass=$(openssl rand -base64 32 | tr -d '/+=' | head -c 32)
+  else
+    info "Reusing the existing database password"
+  fi
 
   # Build .env
   ENV_CONTENT=$(cat "$env_example")
 
-  apply_var() { ENV_CONTENT=$(echo "$ENV_CONTENT" | sed "s|^${1}=.*|${1}=${2}|"); }
+  # Replace KEY=... in ENV_CONTENT with KEY=value. awk with ENVIRON keeps the
+  # value literal: sed would expand `&`, choke on `|` and differ between BSD
+  # and GNU on backslashes.
+  apply_var() {
+    ENV_CONTENT=$(printf '%s\n' "$ENV_CONTENT" | K="$1" V="$2" awk '
+      index($0, ENVIRON["K"] "=") == 1 { print ENVIRON["K"] "=" ENVIRON["V"]; next }
+      { print }')
+  }
 
   # --- Auto-fill known values ---
   apply_var "APP_NAME" "$APP_NAME"
@@ -1384,13 +1868,14 @@ cmd_setup_app() {
   fi
 
   # --- Auto-detect GitHub repo ---
-  local git_repo=""
-  git_repo=$(git remote get-url origin 2>/dev/null \
-    | sed -E 's|^https://github\.com/||; s|^git@github\.com:||; s|\.git$||' \
-  ) || true
+  # (lowercased: it's used in ghcr.io image names)
+  local git_repo="" repo_rc=0
+  git_repo=$(github_repo) || repo_rc=$?
   if [ -n "$git_repo" ]; then
     apply_var "GITHUB_REPOSITORY" "$git_repo"
     info "Detected GitHub repo: ${git_repo}"
+  elif [ "$repo_rc" -eq 2 ]; then
+    warn "The git remote 'origin' isn't on github.com, so GITHUB_REPOSITORY can't be filled in. Deploys push images to ghcr.io and need a GitHub origin."
   fi
 
   # --- Prompt for remaining unfilled values ---
@@ -1399,36 +1884,50 @@ cmd_setup_app() {
   echo -e "Press Enter to skip optional values"
   echo ""
 
+  # Template values that still need a real value.
+  is_placeholder() {
+    printf '%s' "$1" | grep -qiE 'CHANGE_ME|your-org|your-email|yourdomain|xxxxx|sk-ant|^sk-'
+  }
+
+  env_value_of() {
+    printf '%s\n' "$ENV_CONTENT" | grep "^${1}=" | head -1 | cut -d'=' -f2- || true
+  }
+
   prompt_and_apply() {
     local key="$1"
     local desc="$2"
     local current
-    current=$(echo "$ENV_CONTENT" | grep "^${key}=" | head -1 | cut -d'=' -f2-)
+    current=$(env_value_of "$key")
 
     # Already has a real value (not a placeholder) — skip
-    if [ -n "$current" ] && ! echo "$current" | grep -qiE 'CHANGE_ME|your-org|your-email|yourdomain|xxxxx|sk-ant|sk-'; then
+    if [ -n "$current" ] && ! is_placeholder "$current"; then
       return
     fi
 
-    # Check cache for previously entered value
-    local cached
-    cached=$(cache_get "$key")
-
     local value
-    value=$(prompt_default "$desc" "$cached")
+    value=$(env_override "$key")
+    if [ -z "$value" ]; then
+      # Check cache for previously entered value
+      local cached
+      cached=$(cache_get "$key")
+      value=$(prompt_default "$desc" "$cached" "$(secret_flag "$key")")
+    fi
     if [ -n "$value" ]; then
-      # Quote values with special shell characters
-      if echo "$value" | grep -qE '[<>|&;()$ ]'; then
-        value="\"${value}\""
-      fi
-      apply_var "$key" "$value"
+      # docker compose reads .env as KEY=VALUE data, not as shell, so no
+      # shell quoting (see dotenv_value). A newline would start a new line.
+      case "$value" in
+        *$'\n'*|*$'\r'*) error "The value for ${key} contains a line break, which .env files can't hold." ;;
+      esac
+      apply_var "$key" "$(dotenv_value "$value")"
       cache_set "$key" "$value"
     fi
   }
 
   # Dynamically prompt for every unfilled value in the template
   local current_section=""
-  while IFS= read -r line; do
+  # Read the template on fd 3: the prompts inside the loop read the user's
+  # answers from stdin, which must not be the template file.
+  while IFS= read -r line <&3; do
     # Track section headers from comments
     if [[ "$line" =~ ^#\ ---\ (.+)\ --- ]]; then
       current_section="${BASH_REMATCH[1]}"
@@ -1445,8 +1944,8 @@ cmd_setup_app() {
 
       # Skip keys we already auto-filled
       local current_val
-      current_val=$(echo "$ENV_CONTENT" | grep "^${key}=" | head -1 | cut -d'=' -f2-)
-      if [ -n "$current_val" ] && ! echo "$current_val" | grep -qiE 'CHANGE_ME|your-org|your-email|yourdomain|xxxxx|sk-ant|sk-'; then
+      current_val=$(env_value_of "$key")
+      if [ -n "$current_val" ] && ! is_placeholder "$current_val"; then
         continue
       fi
 
@@ -1459,32 +1958,54 @@ cmd_setup_app() {
 
       prompt_and_apply "$key" "$key"
     fi
-  done < "$env_example"
+  done 3< "$env_example"
+
+  # Without a terminal nobody could answer the prompts above. Don't upload
+  # CHANGE_ME values the app would run with: list what's missing and stop.
+  if [ ! -t 0 ]; then
+    local unfilled="" k v
+    while IFS= read -r line; do
+      [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*) ]] || continue
+      k="${BASH_REMATCH[1]}"
+      v="${BASH_REMATCH[2]}"
+      if is_placeholder "$v"; then
+        unfilled="${unfilled} ${k}"
+      fi
+    done <<< "$ENV_CONTENT"
+    if [ -n "$unfilled" ]; then
+      local first="${unfilled# }"
+      first="${first%% *}"
+      echo -e "${RED}[ERROR]${NC} These .env values still have placeholders:${unfilled}"
+      echo "  Run ./deploy setup-app ${ENV_NAME} in a terminal to fill them in, or set them"
+      echo "  as DEPLOY_ENV_<KEY>=value environment variables (e.g. DEPLOY_ENV_${first}=...)."
+      echo "  Nothing was uploaded to the server."
+      exit 1
+    fi
+  fi
 
   echo ""
   info "Deploying to server..."
 
-  # Write .env to a temp file and scp it (avoids nested heredoc issues)
-  local tmp_env=$(mktemp)
-  echo "$ENV_CONTENT" > "$tmp_env"
-
-  # Uppercase app name for env var prefix
-  local app_name_upper
-  app_name_upper=$(echo "$APP_NAME" | tr '[:lower:]' '[:upper:]' | tr '-' '_')
-
-  # Create directories and upload .env
+  # Create directories and upload .env. It goes over ssh's stdin straight
+  # into a file created 0600 (umask), so no local temp copy of the secrets is
+  # left behind if the run is interrupted, and it's never world-readable.
   remote "mkdir -p ${APP_DIR} ${DATA_DIR}"
-  scp -q "$tmp_env" "${SSH_USER}@${SSH_HOST}:${APP_DIR}/.env"
-  remote "chmod 600 ${APP_DIR}/.env"
-  rm -f "$tmp_env"
+  printf '%s\n' "$ENV_CONTENT" \
+    | remote "umask 077 && cat > ${APP_DIR}/.env && chmod 600 ${APP_DIR}/.env" \
+    || error "Uploading ${APP_DIR}/.env failed."
 
   # Create database
   info "Creating database..."
-  remote "set -a && source /opt/shared/.env && set +a && docker exec -i shared-postgres psql -U \"\$POSTGRES_ADMIN_USER\" -d postgres" <<EOSQL
+  # ON_ERROR_STOP: without it psql exits 0 on SQL errors and setup-app
+  # reported success with no database. The admin user is read from the
+  # shared .env as text; sourcing it would run its values as shell.
+  remote "docker exec -i shared-postgres psql -v ON_ERROR_STOP=1 -U \"\$(sed -n 's/^POSTGRES_ADMIN_USER=//p' /opt/shared/.env | head -1 | tr -d \"\\\"'\")\" -d postgres" <<EOSQL || error "Creating the database failed. See the psql output above."
 DO \$\$
 BEGIN
     IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '${db_user}') THEN
         CREATE ROLE ${db_user} WITH LOGIN PASSWORD '${db_pass}';
+    ELSE
+        ALTER ROLE ${db_user} WITH LOGIN PASSWORD '${db_pass}';
     END IF;
 END
 \$\$;
@@ -1493,8 +2014,9 @@ WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '${db_name}')\\gexec
 GRANT ALL PRIVILEGES ON DATABASE ${db_name} TO ${db_user};
 EOSQL
 
-  # Save DB creds to shared env
-  remote "grep -q '^${app_name_upper}_DB_USER' /opt/shared/.env 2>/dev/null || cat >> /opt/shared/.env <<< '
+  # Save DB creds to the shared env, replacing any earlier entry for this app
+  # (it used to be skipped when present, leaving a stale password).
+  remote "sed -i -e '/^# --- ${APP_NAME} ---\$/d' -e '/^${app_name_upper}_DB_\(USER\|PASSWORD\|NAME\)=/d' /opt/shared/.env && cat >> /opt/shared/.env <<< '
 # --- ${APP_NAME} ---
 ${app_name_upper}_DB_USER=${db_user}
 ${app_name_upper}_DB_PASSWORD=${db_pass}
@@ -1502,7 +2024,7 @@ ${app_name_upper}_DB_NAME=${db_name}'"
 
   if [ -f "${DEPLOY_DIR}/docker-compose.prod.yml" ]; then
     info "Copying docker-compose.prod.yml..."
-    scp -q "${DEPLOY_DIR}/docker-compose.prod.yml" "${SSH_USER}@${SSH_HOST}:${APP_DIR}/docker-compose.prod.yml"
+    rscp "${DEPLOY_DIR}/docker-compose.prod.yml" "${SSH_USER}@${SSH_HOST}:${APP_DIR}/docker-compose.prod.yml"
   fi
 
   echo ""
@@ -1532,12 +2054,13 @@ cmd_deploy() {
   fi
 
   # --- Detect GitHub repo for image name ---
-  local git_repo=""
-  git_repo=$(git remote get-url origin 2>/dev/null \
-    | sed -E 's|^https://github\.com/||; s|^git@github\.com:||; s|\.git$||' \
-  ) || true
+  # (lowercased: GHCR rejects image names with capitals)
+  local git_repo="" repo_rc=0
+  git_repo=$(github_repo) || repo_rc=$?
 
-  if [ -z "$git_repo" ]; then
+  if [ "$repo_rc" -eq 2 ]; then
+    not_github_error
+  elif [ -z "$git_repo" ]; then
     error "Cannot detect GitHub repo from git remote. Make sure origin is set."
   fi
 
@@ -1547,7 +2070,13 @@ cmd_deploy() {
 
   # --- Build and push Docker image ---
   info "Building Docker image..."
-  docker build -t "$full_image" --platform linux/amd64 --target production "$SCRIPT_DIR"
+  # Only pass --target when the Dockerfile actually declares a `production`
+  # stage — hand-written single-stage Dockerfiles have no named stages.
+  local target_args=()
+  if grep -qiE '^[[:space:]]*FROM[[:space:]].*[[:space:]]AS[[:space:]]+production[[:space:]]*$' "$SCRIPT_DIR/Dockerfile" 2>/dev/null; then
+    target_args=(--target production)
+  fi
+  docker build -t "$full_image" --platform linux/amd64 ${target_args[@]+"${target_args[@]}"} "$SCRIPT_DIR"
 
   info "Pushing to GHCR..."
   local push_output
@@ -1574,116 +2103,113 @@ cmd_deploy() {
 
   # --- Sync deployment files ---
   info "Syncing deployment files..."
-  scp -q "${DEPLOY_DIR}/docker-compose.prod.yml" "${SSH_USER}@${SSH_HOST}:${APP_DIR}/docker-compose.prod.yml"
-  scp -q "${DEPLOY_DIR}/shared/docker-compose.yml" "${SSH_USER}@${SSH_HOST}:/opt/shared/docker-compose.yml"
-  scp -q "${DEPLOY_DIR}/shared/traefik/traefik.yml" "${SSH_USER}@${SSH_HOST}:/opt/shared/traefik/traefik.yml"
+  rscp "${DEPLOY_DIR}/docker-compose.prod.yml" "${SSH_USER}@${SSH_HOST}:${APP_DIR}/docker-compose.prod.yml"
+  # The shared stack (Traefik, Postgres, Redis) belongs to the server, not to
+  # this project: setup-server installs it, and other projects on the same
+  # server rely on it. Only fill in files that are missing, so one project's
+  # copy can't overwrite the live config (and the certificate email in it).
+  local f
+  for f in docker-compose.yml traefik/traefik.yml; do
+    if [ -f "${DEPLOY_DIR}/shared/${f}" ] && [ "$(remote "[ -f /opt/shared/${f} ] && echo yes || echo no")" = "no" ]; then
+      remote "mkdir -p /opt/shared/traefik"
+      rscp "${DEPLOY_DIR}/shared/${f}" "${SSH_USER}@${SSH_HOST}:/opt/shared/${f}"
+    fi
+  done
 
   # --- Validate .env files before deploying ---
   info "Validating .env files..."
 
+  # Check an .env file on the server without running it: docker compose
+  # reads it as data, so it's never sourced. Lines must be KEY=VALUE, a
+  # comment or blank; a quoted value may span lines.
   validate_and_fix_env() {
     local env_path="$1"
     local env_label="$2"
+    local fix_hint="$3"
+    local problems check_script
+    read -r -d '' check_script <<'CHECK_ENV' || true
+[ -f "$F" ] || exit 0
+awk '
+  function report(n, why, text) {
+    # Show the key, never the value: a broken line may hold a secret.
+    if (match(text, /[=:]/)) text = substr(text, 1, RSTART) "..."
+    else if (length(text) > 12) text = substr(text, 1, 12) "..."
+    printf "%d\t%s\t%s\n", n, why, text
+  }
+  {
+    line = $0
+    sub(/\r$/, "", line)
+    if (inq != "") { if (index(line, inq) > 0) inq = ""; next }
+    if (line ~ /^[ \t]*$/ || line ~ /^[ \t]*#/) next
+    sub(/^[ \t]+/, "", line)
+    sub(/^export[ \t]+/, "", line)
+    # compose also accepts spaces around "=" and YAML-style KEY: VALUE
+    if (line !~ /^[A-Za-z_][A-Za-z0-9_.-]*[ \t]*[=:]/) { report(NR, "not KEY=VALUE", line); next }
+    match(line, /[=:]/)
+    val = substr(line, RSTART + 1)
+    sub(/^[ \t]+/, "", val)
+    q = substr(val, 1, 1)
+    if ((q == "\"" || q == "\047") && index(substr(val, 2), q) == 0) { inq = q; start = NR; startline = line }
+  }
+  END { if (inq != "") report(start, "quote is never closed", startline) }
+' "$F"
+CHECK_ENV
 
     while true; do
-      # Try sourcing the .env on the server — capture errors
-      local env_error
-      env_error=$(remote "bash -c 'set -a; source ${env_path} 2>&1' 2>&1") || true
+      problems=$(printf 'F=%q\n%s\n' "$env_path" "$check_script" | remote bash -s) || true
 
-      if echo "$env_error" | grep -q "syntax error\|unexpected token\|bad substitution"; then
-        # Find the problematic line
-        local error_line
-        error_line=$(echo "$env_error" | grep -oE 'line [0-9]+' | head -1 | grep -oE '[0-9]+')
-
-        echo ""
-        error_no_exit "${env_label} has a syntax error"
-
-        if [ -n "$error_line" ]; then
-          # Show context around the error
-          echo ""
-          echo -e "${YELLOW}  Error near line ${error_line}:${NC}"
-          remote "sed -n '$((error_line > 2 ? error_line - 2 : 1)),${error_line}p' ${env_path}" | while IFS= read -r line; do
-            echo "    $line"
-          done
-          echo ""
-
-          # Get the problematic line content
-          local bad_line
-          bad_line=$(remote "sed -n '${error_line}p' ${env_path}")
-          local bad_key
-          bad_key=$(echo "$bad_line" | cut -d'=' -f1)
-          local bad_value
-          bad_value=$(echo "$bad_line" | cut -d'=' -f2-)
-
-          echo -e "${YELLOW}  Tip: Values with special characters (<, >, &, etc.) need quotes${NC}"
-          echo ""
-
-          pick_option "How do you want to fix this?" \
-            "Auto-fix — wrap the value in quotes" \
-            "Edit — enter a new value for ${bad_key}" \
-            "SSH — open a shell to fix it manually" \
-            "Skip — continue anyway (may fail)"
-
-          case $MENU_RESULT in
-            1)
-              # Auto-quote the value
-              remote "sed -i '${error_line}s|^${bad_key}=.*|${bad_key}=\"${bad_value}\"|' ${env_path}"
-              info "Fixed: ${bad_key} value wrapped in quotes"
-              continue  # Re-validate
-              ;;
-            2)
-              # Let user enter new value
-              local new_value
-              new_value=$(prompt_default "New value for ${bad_key}" "")
-              if [ -n "$new_value" ]; then
-                # Quote if it has special chars
-                if echo "$new_value" | grep -qE '[<>|&;()$ ]'; then
-                  new_value="\"${new_value}\""
-                fi
-                remote "sed -i '${error_line}s|^${bad_key}=.*|${bad_key}=${new_value}|' ${env_path}"
-                info "Updated ${bad_key}"
-              fi
-              continue  # Re-validate
-              ;;
-            3)
-              # Open SSH for manual fix
-              warn "Fix the file at ${env_path}, then exit the shell to continue"
-              ssh -t "${SSH_USER}@${SSH_HOST}" "nano ${env_path} || vi ${env_path}"
-              continue  # Re-validate
-              ;;
-            4)
-              warn "Skipping validation — deploy may fail"
-              break
-              ;;
-          esac
-        else
-          # Can't pinpoint the line
-          echo -e "  ${env_error}"
-          echo ""
-          if confirm "Open SSH to fix ${env_path} manually?"; then
-            ssh -t "${SSH_USER}@${SSH_HOST}" "nano ${env_path} || vi ${env_path}"
-            continue
-          else
-            break
-          fi
-        fi
-      else
-        # No errors
+      if [ -z "$problems" ]; then
         break
       fi
+
+      echo ""
+      warn "${env_label} has lines docker compose can't read (${env_path}):"
+      local n why text
+      while IFS=$'\t' read -r n why text; do
+        echo "    line ${n}: ${why}  (${text})"
+      done <<< "$problems"
+      echo "  Each line should be KEY=VALUE, a # comment or blank. Values need no shell quoting."
+      echo ""
+
+      # Without a terminal nobody can fix it now. docker compose gives the
+      # final word, so carry on rather than guess.
+      if [ ! -t 0 ]; then
+        warn "Continuing anyway. Fix it with: ${fix_hint}"
+        break
+      fi
+
+      pick_option "How do you want to fix this?" \
+        "Edit — open the file on the server in an editor" \
+        "Skip — continue anyway (may fail)" \
+        "Stop — cancel this deploy"
+
+      case $MENU_RESULT in
+        1)
+          warn "Fix the file at ${env_path}, then exit the editor to continue"
+          ssh -t "${SSH_USER}@${SSH_HOST}" "nano ${env_path} || vi ${env_path}"
+          continue  # Re-validate
+          ;;
+        2)
+          warn "Skipping validation — deploy may fail"
+          break
+          ;;
+        3)
+          error "Deploy cancelled. Fix ${env_path} and deploy again."
+          ;;
+      esac
     done
   }
 
-  # Helper that prints error without exiting
-  error_no_exit() { echo -e "${RED}[ERROR]${NC} $1"; }
-
-  validate_and_fix_env "/opt/shared/.env" "Shared .env"
-  validate_and_fix_env "${APP_DIR}/.env" "App .env (${APP_NAME})"
+  validate_and_fix_env "/opt/shared/.env" "Shared .env" "./deploy ssh ${ENV_NAME}, then edit /opt/shared/.env"
+  validate_and_fix_env "${APP_DIR}/.env" "App .env (${APP_NAME})" "./deploy env ${ENV_NAME} edit"
 
   # --- Ensure server can pull from GHCR ---
   local ghcr_check
-  ghcr_check=$(remote "cat ~/.docker/config.json 2>/dev/null | grep ghcr.io" || true)
-  if [ -z "$ghcr_check" ]; then
+  # Logged in when docker's config mentions ghcr.io (in auths or
+  # credHelpers). Otherwise ask the registry: this also succeeds when the
+  # credentials live in a credsStore, or when the image is public.
+  ghcr_check=$(remote "if grep -qs 'ghcr\\.io' ~/.docker/config.json; then echo ok; elif docker manifest inspect $(printf '%q' "$full_image") >/dev/null 2>&1; then echo ok; fi" || true)
+  if [ "$ghcr_check" != "ok" ]; then
     warn "Server is not logged in to GHCR."
     echo ""
     local gh_user
@@ -1691,7 +2217,12 @@ cmd_deploy() {
     local gh_token
     gh_token=$(prompt_cached "GHCR_TOKEN" "GitHub token (with read:packages scope)")
     if [ -n "$gh_user" ] && [ -n "$gh_token" ]; then
-      remote "echo '${gh_token}' | docker login ghcr.io -u '${gh_user}' --password-stdin"
+      require_valid_github_user "$gh_user"
+      # The token goes over ssh's stdin, not the command line, where it
+      # would show up in the server's process list and shell logs.
+      printf '%s\n' "$gh_token" \
+        | remote "docker login ghcr.io -u $(printf '%q' "$gh_user") --password-stdin" \
+        || error "docker login ghcr.io failed on the server. Check the GitHub username and token."
       info "Server logged in to GHCR"
     else
       warn "Skipping GHCR login — pull may fail if image is private"
@@ -1700,51 +2231,86 @@ cmd_deploy() {
 
   # --- Deploy ---
   info "Deploying on server..."
-  # Build data directory creation commands from config
-  local data_dir_cmds=""
-  for dir in ${DATA_DIRS:-}; do
-    data_dir_cmds="${data_dir_cmds}mkdir -p /mnt/data/apps/${APP_NAME}/${dir}; "
-  done
-  # Empty positional args collapse during SSH transport — substitute a harmless
-  # no-op so the remote shell always sees six args under `set -u`.
-  [ -z "$data_dir_cmds" ] && data_dir_cmds=":"
-
-  remote bash -s -- "$full_image" "$APP_NAME" "$APP_DIR" "$HEALTH_PATH" "$APP_PORT" "$data_dir_cmds" <<'REMOTE_SCRIPT'
+  # Values reach the server as `printf %q` assignments at the top of the
+  # script rather than as ssh arguments: ssh joins its arguments with spaces
+  # and the remote shell re-splits them, which mangled DATA_DIRS and any
+  # HEALTH_PATH containing `&`, `?` or `;`.
+  local remote_rc=0
+  {
+    printf '%s=%q\n' \
+      FULL_IMAGE "$full_image" \
+      APP_NAME "$APP_NAME" \
+      APP_DIR "$APP_DIR" \
+      APP_PORT "$APP_PORT" \
+      HEALTH_PATH "$HEALTH_PATH" \
+      HEALTH_MATCH "$HEALTH_MATCH" \
+      DATA_DIRS "${DATA_DIRS:-}"
+    cat <<'REMOTE_SCRIPT'
 set -euo pipefail
-
-FULL_IMAGE="$1"
-APP_NAME="$2"
-APP_DIR="$3"
-HEALTH_PATH="$4"
-APP_PORT="$5"
-DATA_DIR_CMDS="$6"
 
 docker network create proxy 2>/dev/null || true
 docker network create shared-db 2>/dev/null || true
 
 # Create data directories
-eval "$DATA_DIR_CMDS" 2>/dev/null || true
+for dir in $DATA_DIRS; do
+  mkdir -p -- "/mnt/data/apps/${APP_NAME}/${dir}"
+done
 
+# docker compose reads .env from the project folder itself (and env_file
+# passes it to the container), so the .env files aren't sourced here: they
+# are data, and sourcing would run any $(...) or backticks in them as root.
 cd /opt/shared
-set -a; source .env; set +a
 docker compose up -d --remove-orphans
 
-cd ${APP_DIR}
-set -a; source .env; set +a
+cd "${APP_DIR}"
 export APP_VERSION="${FULL_IMAGE##*:}"
 
-docker compose -f docker-compose.prod.yml pull app 2>/dev/null || true
+echo "Pulling ${FULL_IMAGE}..."
+docker compose -f docker-compose.prod.yml pull app
 docker compose -f docker-compose.prod.yml up -d --remove-orphans
 
-docker image prune -f
+# Health check from the host, against the container's own IP. Running wget
+# inside the container fails for images that don't ship it (distroless,
+# slim Python/Node), so that is only the fallback when curl is missing.
+container="${APP_NAME}-app"
+health_get() {
+  local ip
+  ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$container" 2>/dev/null | awk '{print $1}')
+  if [ -n "$ip" ] && command -v curl >/dev/null 2>&1; then
+    curl -fsS --max-time 5 "http://${ip}:${APP_PORT}${HEALTH_PATH}" 2>/dev/null
+  else
+    docker exec "$container" wget -q -O- "http://localhost:${APP_PORT}${HEALTH_PATH}" 2>/dev/null
+  fi
+}
 
-sleep 10
-if docker exec ${APP_NAME}-app wget -q -O- "http://localhost:${APP_PORT}${HEALTH_PATH}" > /dev/null 2>&1; then
-  echo "Health check passed"
-else
-  echo "WARNING: Health check failed — check: docker logs ${APP_NAME}-app"
+echo "Waiting for the app to answer on ${HEALTH_PATH}..."
+healthy=0
+for _ in $(seq 1 12); do
+  sleep 5
+  if body=$(health_get) && printf '%s' "$body" | grep -qE -- "$HEALTH_MATCH"; then
+    healthy=1
+    break
+  fi
+done
+
+if [ "$healthy" != 1 ]; then
+  state=$(docker inspect -f '{{.State.Status}}' "$container" 2>/dev/null || echo "not found")
+  echo "Health check failed: ${container} (${state}) did not answer ${HEALTH_PATH} with '${HEALTH_MATCH}' within 60s."
+  echo "--- Last 30 lines of ${container} logs ---"
+  docker logs --tail 30 "$container" 2>&1 | sed 's/^/  /' || true
+  exit 3
 fi
+
+echo "Health check passed"
+docker image prune -f >/dev/null
 REMOTE_SCRIPT
+  } | remote bash -s || remote_rc=$?
+
+  case "$remote_rc" in
+    0) ;;
+    3) error "The new version is running but isn't healthy. Check the logs above, then fix the app or the health check settings (HEALTH_PATH, HEALTH_MATCH in .deploy/config)." ;;
+    *) error "Deploy failed on the server (exit ${remote_rc}). See the output above." ;;
+  esac
 
   echo ""
   info "Deployed ${APP_NAME} to ${ENV_NAME}!"
@@ -1789,6 +2355,7 @@ cmd_setup_github() {
 
   local gh_user
   gh_user=$(prompt_required_cached "GHCR_USER" "Your GitHub username")
+  require_valid_github_user "$gh_user"
 
   local gh_token
   gh_token=$(prompt_required_cached "GHCR_TOKEN" "Paste your GitHub token")
@@ -1822,6 +2389,14 @@ cmd_setup_github() {
       local remote_raw=$(cat "$f" | tr -d '[:space:]')
       local ssh_part="${remote_raw%%:*}"
       local server_key="${ssh_part}"
+      case "$ssh_part" in
+        *@*) ;;
+        *) warn "Skipping $(basename "$f"): expected user@host:app"; continue ;;
+      esac
+      if ! valid_remote_part "${ssh_part%%@*}" || ! valid_remote_part "${ssh_part#*@}"; then
+        warn "Skipping $(basename "$f"): invalid user or host '${ssh_part}'"
+        continue
+      fi
 
       # Skip if already done this server
       if echo "$servers_done" | grep -qF "$server_key"; then
@@ -1830,8 +2405,8 @@ cmd_setup_github() {
       servers_done="${servers_done}${server_key};"
 
       info "Logging in on ${server_key}..."
-      if ssh -q -o ConnectTimeout=5 "${server_key}" \
-        "echo '${gh_token}' | docker login ghcr.io -u '${gh_user}' --password-stdin" 2>/dev/null; then
+      if printf '%s\n' "$gh_token" | ssh "${SSH_OPTS[@]}" -o ConnectTimeout=5 "${server_key}" \
+        "docker login ghcr.io -u $(printf '%q' "$gh_user") --password-stdin" 2>/dev/null; then
         info "  ${server_key} — success"
       else
         warn "  ${server_key} — failed (check SSH access)"
@@ -1849,13 +2424,13 @@ cmd_setup_github() {
   echo -e "${BOLD}4. Verify${NC}"
   echo ""
 
-  local git_repo=""
-  git_repo=$(git remote get-url origin 2>/dev/null \
-    | sed -E 's|^https://github\.com/||; s|^git@github\.com:||; s|\.git$||' \
-  ) || true
+  local git_repo="" repo_rc=0
+  git_repo=$(github_repo) || repo_rc=$?
 
   if [ -n "$git_repo" ]; then
     info "Your images will be pushed to: ghcr.io/${git_repo}"
+  elif [ "$repo_rc" -eq 2 ]; then
+    warn "The git remote 'origin' ($(github_origin_url)) isn't on github.com. Deploys need a GitHub origin to push to ghcr.io."
   fi
 
   # -------------------------------------------------------------------------
@@ -1886,7 +2461,7 @@ cmd_setup_github() {
 
 cmd_logs() {
   remote_check
-  remote "cd ${APP_DIR} && set -a && source .env && set +a && docker compose -f docker-compose.prod.yml logs -f --tail 100"
+  remote "cd ${APP_DIR} && docker compose -f docker-compose.prod.yml logs -f --tail 100"
 }
 
 # =============================================================================
@@ -1897,10 +2472,10 @@ cmd_status() {
   remote_check
   echo ""
   echo -e "${CYAN}--- ${APP_NAME} ---${NC}"
-  remote "cd ${APP_DIR} && set -a && source .env && set +a && docker compose -f docker-compose.prod.yml ps" 2>/dev/null || echo "  (not running)"
+  remote "cd ${APP_DIR} && docker compose -f docker-compose.prod.yml ps" 2>/dev/null || echo "  (not running)"
   echo ""
   echo -e "${CYAN}--- Shared Infrastructure ---${NC}"
-  remote "cd /opt/shared && set -a && source .env && set +a && docker compose ps"
+  remote "cd /opt/shared && docker compose ps"
 }
 
 # =============================================================================
@@ -1924,10 +2499,11 @@ cmd_check() {
   # 1. SSH connectivity
   # -------------------------------------------------------------------------
   echo -e "${BOLD}Server${NC}"
-  if ssh -q -o ConnectTimeout=5 "${SSH_USER}@${SSH_HOST}" "echo ok" > /dev/null 2>&1; then
+  if ssh_ok; then
     check_pass "SSH connection to ${SSH_USER}@${SSH_HOST}"
   else
     check_fail "SSH connection to ${SSH_USER}@${SSH_HOST}"
+    [ -n "$SSH_ERROR" ] && printf '%s\n' "$SSH_ERROR" | sed 's/^/    ssh: /'
     error "Cannot reach server — remaining checks require SSH"
   fi
 
@@ -1966,7 +2542,7 @@ cmd_check() {
   redis_status=$(remote "docker inspect -f '{{.State.Status}}' shared-redis 2>/dev/null" || echo "missing")
   if [ "$redis_status" = "running" ]; then
     local redis_ping
-    redis_ping=$(remote "set -a && source /opt/shared/.env && set +a && docker exec shared-redis redis-cli -a \"\$REDIS_PASSWORD\" ping 2>/dev/null" || echo "fail")
+    redis_ping=$(remote "docker exec shared-redis redis-cli --no-auth-warning -a \"\$(sed -n 's/^REDIS_PASSWORD=//p' /opt/shared/.env | head -1 | tr -d \"\\\"'\")\" ping 2>/dev/null" || echo "fail")
     if echo "$redis_ping" | grep -q "PONG"; then
       check_pass "Redis is running and responding"
     else
@@ -2030,9 +2606,12 @@ cmd_check() {
   echo ""
   echo -e "${BOLD}HTTP Health${NC}"
 
-  # Internal health check (via docker exec)
-  local internal_health
-  internal_health=$(remote "docker exec ${APP_NAME}-app wget -q -O- http://localhost:${APP_PORT}${HEALTH_PATH} 2>/dev/null" || echo "")
+  # Internal health check: from the host to the container's IP (falls back to
+  # wget inside the container when the host has no curl — many images don't
+  # ship wget, so that can't be the default).
+  local internal_health health_url_path
+  health_url_path=$(printf '%q' "${APP_PORT}${HEALTH_PATH}")
+  internal_health=$(remote "c=${APP_NAME}-app; ip=\$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' \$c 2>/dev/null | awk '{print \$1}'); if [ -n \"\$ip\" ] && command -v curl >/dev/null 2>&1; then curl -fsS --max-time 5 http://\$ip:${health_url_path} 2>/dev/null; else docker exec \$c wget -q -O- http://localhost:${health_url_path} 2>/dev/null; fi" || echo "")
   if echo "$internal_health" | grep -qE "${HEALTH_MATCH}"; then
     check_pass "Internal health check (app:${APP_PORT}${HEALTH_PATH}) — OK"
   elif [ -n "$internal_health" ]; then
@@ -2060,12 +2639,15 @@ cmd_check() {
     echo -e "${BOLD}Domain & SSL${NC}"
 
     # DNS resolution
-    local resolved_ip
-    resolved_ip=$(dig +short "$APP_DOMAIN" 2>/dev/null | head -1)
-    if [ "$resolved_ip" = "$SSH_HOST" ]; then
+    local resolved_ip="" dns_rc=0 host_ip
+    resolved_ip=$(resolve_ipv4 "$APP_DOMAIN") || dns_rc=$?
+    host_ip=$(ssh_host_ipv4)
+    if [ "$dns_rc" -eq 2 ]; then
+      check_warn "DNS: skipped (dig isn't installed on this machine)"
+    elif [ -n "$resolved_ip" ] && [ "$resolved_ip" = "$host_ip" ]; then
       check_pass "DNS: ${APP_DOMAIN} → ${SSH_HOST}"
     elif [ -n "$resolved_ip" ]; then
-      check_fail "DNS: ${APP_DOMAIN} → ${resolved_ip} (expected ${SSH_HOST})"
+      check_fail "DNS: ${APP_DOMAIN} → ${resolved_ip} (expected ${host_ip:-$SSH_HOST})"
     else
       check_fail "DNS: ${APP_DOMAIN} does not resolve"
     fi
@@ -2083,7 +2665,7 @@ cmd_check() {
 
     # SSL certificate check
     local ssl_expiry
-    ssl_expiry=$(echo | openssl s_client -servername "$APP_DOMAIN" -connect "${APP_DOMAIN}:443" 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
+    ssl_expiry=$(echo | openssl s_client -servername "$APP_DOMAIN" -connect "${APP_DOMAIN}:443" 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2 || true)
     if [ -n "$ssl_expiry" ]; then
       check_pass "SSL certificate valid until: ${ssl_expiry}"
     else
@@ -2111,7 +2693,7 @@ cmd_check() {
   local mem_info
   mem_info=$(remote "free -m | awk '/^Mem:/ {printf \"%dMB / %dMB (%d%%)\", \$3, \$2, \$3*100/\$2}'" || echo "unknown")
   local mem_pct
-  mem_pct=$(echo "$mem_info" | grep -oE '[0-9]+%' | tr -d '%')
+  mem_pct=$(echo "$mem_info" | grep -oE '[0-9]+%' | tr -d '%' || true)
   if [ "$mem_pct" -lt 80 ] 2>/dev/null; then
     check_pass "Memory: ${mem_info}"
   elif [ "$mem_pct" -lt 90 ] 2>/dev/null; then
@@ -2147,6 +2729,11 @@ cmd_check() {
     fi
   fi
   echo ""
+
+  # Bishop reads the exit code to colour the result.
+  if [ "$fail" -gt 0 ]; then
+    exit 1
+  fi
 }
 
 # =============================================================================
@@ -2191,12 +2778,12 @@ cmd_env() {
       remote "cat ${APP_DIR}/.env" | while IFS= read -r line; do
         if [[ "$line" =~ ^#.* ]]; then
           echo -e "  ${YELLOW}${line}${NC}"
-        elif [[ "$line" =~ ^[A-Z_]+=.+ ]]; then
+        elif [[ "$line" == *=* ]]; then
           local key="${line%%=*}"
           local val="${line#*=}"
           # Mask secrets
-          if echo "$key" | grep -qiE 'SECRET|PASSWORD|KEY|TOKEN'; then
-            val="${val:0:4}••••"
+          if is_secret_key "$key"; then
+            val="••••"
           fi
           echo -e "  ${CYAN}${key}${NC}=${val}"
         elif [ -n "$line" ]; then
@@ -2209,52 +2796,83 @@ cmd_env() {
       ;;
 
     get)
-      local key
-      key=$(prompt_required "Variable name")
-      key=$(echo "$key" | tr '[:lower:]' '[:upper:]')
-      local val
-      val=$(remote "grep '^${key}=' ${APP_DIR}/.env | cut -d'=' -f2-")
-      if [ -n "$val" ]; then
-        echo -e "\n  ${CYAN}${key}${NC}=${val}\n"
-      else
+      local key="${ENV_KEY_ARG:-}"
+      if [ -z "$key" ]; then
+        key=$(prompt_required "Variable name")
+      fi
+      key=$(printf '%s' "$key" | tr '[:lower:]' '[:upper:]')
+      require_valid_env_key "$key"
+      local line
+      line=$(remote "grep -m1 '^${key}=' ${APP_DIR}/.env" || true)
+      if [ -z "$line" ]; then
         warn "${key} not found in .env"
+      elif is_secret_key "$key"; then
+        local val="${line#*=}"
+        echo -e "\n  ${CYAN}${key}${NC}=•••• (hidden, ${#val} characters; see it with ./deploy env ${ENV_NAME} edit)\n"
+      else
+        echo -e "\n  ${CYAN}${key}${NC}=${line#*=}\n"
       fi
       ;;
 
     set)
-      local key
-      key=$(prompt_required "Variable name")
-      key=$(echo "$key" | tr '[:lower:]' '[:upper:]')
+      local key="${ENV_KEY_ARG:-}"
+      if [ -z "$key" ]; then
+        key=$(prompt_required "Variable name")
+      fi
+      key=$(printf '%s' "$key" | tr '[:lower:]' '[:upper:]')
+      require_valid_env_key "$key"
 
-      # Show current value if exists
+      # Show current value if exists (never a secret's)
       local current
-      current=$(remote "grep '^${key}=' ${APP_DIR}/.env | cut -d'=' -f2-" 2>/dev/null || echo "")
+      current=$(remote "grep -m1 '^${key}=' ${APP_DIR}/.env" 2>/dev/null || true)
       if [ -n "$current" ]; then
-        info "Current value: ${current}"
+        if is_secret_key "$key"; then
+          info "${key} is already set (value hidden)"
+        else
+          info "Current value: ${current#*=}"
+        fi
       fi
 
       local val
-      val=$(prompt_required "Value for ${key}")
-
-      # Quote if special characters
-      if echo "$val" | grep -qE '[<>|&;()$ ]'; then
-        val="\"${val}\""
+      val=$(env_override "$key")
+      if [ -z "$val" ]; then
+        val=$(prompt_required "Value for ${key}" "" "$key" "$(secret_flag "$key")") || exit 1
       fi
+      case "$val" in
+        *$'\n'*|*$'\r'*) error "The value for ${key} contains a line break, which .env files can't hold." ;;
+      esac
+      val=$(dotenv_value "$val")
 
-      # Check if key exists — update or append
-      local exists
-      exists=$(remote "grep -c '^${key}=' ${APP_DIR}/.env" 2>/dev/null || echo "0")
-      if [ "$exists" -gt 0 ]; then
-        remote "sed -i 's|^${key}=.*|${key}=${val}|' ${APP_DIR}/.env"
-        info "Updated ${key}"
-      else
-        remote "echo '${key}=${val}' >> ${APP_DIR}/.env"
-        info "Added ${key}"
-      fi
+      # The value travels base64-encoded inside a script on ssh's stdin, and
+      # awk writes it from the environment: nothing in it is ever parsed by
+      # a shell or by sed.
+      local b64 set_script state
+      b64=$(printf '%s' "$val" | base64 | tr -d '\n')
+      read -r -d '' set_script <<'SET_ENV' || true
+set -euo pipefail
+V=$(printf '%s' "$B64" | base64 -d)
+umask 077
+state=Added
+if grep -q "^${K}=" "$F" 2>/dev/null; then state=Updated; fi
+tmp=$(mktemp "${F}.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+K="$K" V="$V" awk '
+  index($0, ENVIRON["K"] "=") == 1 { if (!done) print ENVIRON["K"] "=" ENVIRON["V"]; done = 1; next }
+  { print }
+  END { if (!done) print ENVIRON["K"] "=" ENVIRON["V"] }
+' "$F" > "$tmp"
+chmod 600 "$tmp"
+mv "$tmp" "$F"
+trap - EXIT
+echo "$state"
+SET_ENV
+      state=$(printf 'F=%q\nK=%q\nB64=%q\n%s\n' "${APP_DIR}/.env" "$key" "$b64" "$set_script" | remote bash -s) \
+        || error "Couldn't update ${APP_DIR}/.env on the server. See the output above."
+      info "${state:-Updated} ${key}"
 
       echo ""
       if confirm "Restart app to apply?"; then
-        remote "cd ${APP_DIR} && set -a && source .env && set +a && docker compose -f docker-compose.prod.yml restart app" 2>&1
+        remote "cd ${APP_DIR} && APP_VERSION=${ENV_NAME} docker compose -f docker-compose.prod.yml up -d --no-deps --force-recreate app" 2>&1
         info "App restarted"
       else
         warn "Remember to restart: ./deploy restart ${ENV_NAME}"
@@ -2265,14 +2883,14 @@ cmd_env() {
       ssh -t "${SSH_USER}@${SSH_HOST}" "nano ${APP_DIR}/.env || vi ${APP_DIR}/.env"
       echo ""
       if confirm "Restart app to apply changes?"; then
-        remote "cd ${APP_DIR} && set -a && source .env && set +a && docker compose -f docker-compose.prod.yml restart app" 2>&1
+        remote "cd ${APP_DIR} && APP_VERSION=${ENV_NAME} docker compose -f docker-compose.prod.yml up -d --no-deps --force-recreate app" 2>&1
         info "App restarted"
       fi
       ;;
 
     restart)
       info "Restarting ${APP_NAME}..."
-      remote "cd ${APP_DIR} && set -a && source .env && set +a && docker compose -f docker-compose.prod.yml restart app" 2>&1
+      remote "cd ${APP_DIR} && APP_VERSION=${ENV_NAME} docker compose -f docker-compose.prod.yml up -d --no-deps --force-recreate app" 2>&1
       info "Done"
       ;;
   esac
@@ -2285,7 +2903,7 @@ cmd_env() {
 cmd_restart() {
   remote_check
   info "Restarting ${APP_NAME}..."
-  remote "cd ${APP_DIR} && set -a && source .env && set +a && docker compose -f docker-compose.prod.yml restart app" 2>&1
+  remote "cd ${APP_DIR} && APP_VERSION=${ENV_NAME} docker compose -f docker-compose.prod.yml up -d --no-deps --force-recreate app" 2>&1
   info "Done"
 }
 
@@ -2349,8 +2967,10 @@ case "$COMMAND" in
     ;;
   env)
     parse_remote
-    # Support ./deploy env set staging KEY=VALUE shorthand
+    # ./deploy env <env> [list|get|set|edit|restart] [KEY]
+    # (set takes the value from a prompt or DEPLOY_ENV_<KEY>)
     ENV_SUBCMD="${3:-}"
+    ENV_KEY_ARG="${4:-}"
     cmd_env
     ;;
   restart)

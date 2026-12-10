@@ -2,9 +2,9 @@
  * Opinionated scaffolding templates for docker-compose.prod.yml and Dockerfile.
  *
  * Every template is pre-wired to the Traefik + shared-infra setup that the
- * deploy CLI's setup-server installs: two external networks (`traefik`, `shared`),
+ * deploy CLI's setup-server installs: two external networks (`proxy`, `shared-db`),
  * a Let's Encrypt resolver, TLS on 443, a shared Postgres and Redis living on
- * the `shared` network that apps reach via env vars.
+ * the `shared-db` network that apps reach via env vars.
  */
 
 export interface ScaffoldContext {
@@ -35,7 +35,7 @@ export const templates: TemplateOption[] = [
   { kind: "python-api", label: "Python API", description: "FastAPI / Flask / Django — served by uvicorn/gunicorn.", languageHint: "Python" },
   { kind: "go-api", label: "Go API", description: "net/http / chi / gin — compiled static binary.", languageHint: "Go" },
   { kind: "static-frontend", label: "Static frontend", description: "Vite / CRA / SvelteKit static — served by nginx.", languageHint: "nginx" },
-  { kind: "fullstack", label: "Full-stack (frontend + backend)", description: "Separate containers for your API and web UI, behind one domain.", languageHint: "mixed" },
+  { kind: "fullstack", label: "Full-stack (frontend + backend)", description: "Your API, served under /api on your domain. The web UI goes in a second container you can add later.", languageHint: "mixed" },
 ];
 
 // ---------------------------------------------------------------------------
@@ -43,7 +43,9 @@ export const templates: TemplateOption[] = [
 // ---------------------------------------------------------------------------
 
 function image(ctx: ScaffoldContext, suffix = ""): string {
-  const repo = ctx.gitRepo ?? "your-org/your-repo";
+  // GHCR only accepts lowercase image names; the CLI pushes the lowercased
+  // owner/repo too.
+  const repo = (ctx.gitRepo ?? "your-org/your-repo").toLowerCase();
   return `ghcr.io/${repo}${suffix}:${ctx.envName}`;
 }
 
@@ -96,7 +98,7 @@ networks:
     external: true
 `;
   const extraNote = ctx.extraContainers.trim()
-    ? `\n# Extra containers declared in .deploy/config: ${ctx.extraContainers}\n# Add them as additional services below, on the 'shared' network.\n`
+    ? `\n# Extra containers declared in .deploy/config: ${ctx.extraContainers}\n# Add them as additional services below, on the 'shared-db' network.\n`
     : "";
 
   switch (kind) {
@@ -110,11 +112,15 @@ networks:
       return header + baseService(ctx, "app", 80) + "\n" + extraNote + footer;
 
     case "fullstack": {
-      // Two services: the API on <domain>/api and the web UI on <domain>/
+      // `./deploy` builds and pushes one image, from the root Dockerfile, and
+      // health-checks the `app` service (container <appName>-app). So the API
+      // is `app`, served under /api. The web UI needs its own image that the
+      // CLI doesn't build yet, so it ships commented out: an uncommented
+      // service whose image was never pushed would make `compose up` fail.
       const apiDomain = ctx.domain ?? "example.com";
-      const api = `  api:
-    image: ${image(ctx, "-api")}
-    container_name: ${ctx.appName}-api
+      const api = `  app:
+    image: ${image(ctx)}
+    container_name: ${ctx.appName}-app
     restart: unless-stopped
     env_file:
       - .env
@@ -123,25 +129,28 @@ networks:
       - shared-db
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.${ctx.appName}-api.rule=Host(\`${apiDomain}\`) && PathPrefix(\`/api\`)"
-      - "traefik.http.routers.${ctx.appName}-api.entrypoints=websecure"
-      - "traefik.http.routers.${ctx.appName}-api.tls=true"
-      - "traefik.http.routers.${ctx.appName}-api.tls.certresolver=letsencrypt"
-      - "traefik.http.services.${ctx.appName}-api.loadbalancer.server.port=${ctx.appPort}"
+      - "traefik.http.routers.${ctx.appName}.rule=Host(\`${apiDomain}\`) && PathPrefix(\`/api\`)"
+      - "traefik.http.routers.${ctx.appName}.entrypoints=websecure"
+      - "traefik.http.routers.${ctx.appName}.tls=true"
+      - "traefik.http.routers.${ctx.appName}.tls.certresolver=letsencrypt"
+      - "traefik.http.services.${ctx.appName}.loadbalancer.server.port=${ctx.appPort}"
 `;
-      const web = `  web:
-    image: ${image(ctx, "-web")}
-    container_name: ${ctx.appName}-web
-    restart: unless-stopped
-    networks:
-      - proxy
-    labels:
-      - "traefik.enable=true"
-      - "traefik.http.routers.${ctx.appName}-web.rule=Host(\`${apiDomain}\`)"
-      - "traefik.http.routers.${ctx.appName}-web.entrypoints=websecure"
-      - "traefik.http.routers.${ctx.appName}-web.tls=true"
-      - "traefik.http.routers.${ctx.appName}-web.tls.certresolver=letsencrypt"
-      - "traefik.http.services.${ctx.appName}-web.loadbalancer.server.port=80"
+      const web = `  # Web UI — build web/Dockerfile and push it as ${image(ctx, "-web")}
+  # (docker build -t ${image(ctx, "-web")} web && docker push ...),
+  # then uncomment this service.
+  # web:
+  #   image: ${image(ctx, "-web")}
+  #   container_name: ${ctx.appName}-web
+  #   restart: unless-stopped
+  #   networks:
+  #     - proxy
+  #   labels:
+  #     - "traefik.enable=true"
+  #     - "traefik.http.routers.${ctx.appName}-web.rule=Host(\`${apiDomain}\`)"
+  #     - "traefik.http.routers.${ctx.appName}-web.entrypoints=websecure"
+  #     - "traefik.http.routers.${ctx.appName}-web.tls=true"
+  #     - "traefik.http.routers.${ctx.appName}-web.tls.certresolver=letsencrypt"
+  #     - "traefik.http.services.${ctx.appName}-web.loadbalancer.server.port=80"
 `;
       return header + api + "\n" + web + extraNote + footer;
     }
@@ -163,7 +172,7 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm ci --omit=dev
 
-FROM node:20-slim
+FROM node:20-slim AS production
 WORKDIR /app
 ENV NODE_ENV=production
 COPY --from=deps /app/node_modules ./node_modules
@@ -174,7 +183,7 @@ CMD ["node", "dist/server.js"]
 
     case "python-api":
       return `# Generated by Bishop — Python API (uvicorn).
-FROM python:3.12-slim
+FROM python:3.12-slim AS production
 
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends gcc \\
@@ -198,7 +207,7 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags='-s -w' -o /out/app ./cmd/app
 
-FROM gcr.io/distroless/static-debian12
+FROM gcr.io/distroless/static-debian12 AS production
 COPY --from=build /out/app /app
 EXPOSE ${ctx.appPort}
 ENTRYPOINT ["/app"]
@@ -213,7 +222,7 @@ RUN npm ci
 COPY . .
 RUN npm run build
 
-FROM nginx:alpine
+FROM nginx:alpine AS production
 COPY --from=build /app/dist /usr/share/nginx/html
 # If your build output is at /app/build (CRA) or /app/.svelte-kit/output/client,
 # change the COPY above accordingly.
@@ -231,7 +240,7 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm ci --omit=dev
 
-FROM node:20-slim
+FROM node:20-slim AS production
 WORKDIR /app
 ENV NODE_ENV=production
 COPY --from=deps /app/node_modules ./node_modules
@@ -346,7 +355,10 @@ networks:
 `;
 }
 
-export function generateSharedTraefik(acmeEmail = "admin@example.com"): string {
+// The certificate email is filled in on the server by setup-server, from
+// /opt/shared/.env: Let's Encrypt rejects placeholder addresses, and an
+// account without one is allowed.
+export function generateSharedTraefik(acmeEmail = ""): string {
   return `# Generated by Bishop — Traefik static config.
 # Static config changes require a Traefik restart; routing labels on each
 # app service (set in their docker-compose.prod.yml) are picked up dynamically.
@@ -374,7 +386,7 @@ providers:
 certificatesResolvers:
   letsencrypt:
     acme:
-      email: ${acmeEmail}
+      ${acmeEmail ? `email: ${acmeEmail}` : "# email: set by setup-server"}
       storage: /acme.json
       httpChallenge:
         entryPoint: web

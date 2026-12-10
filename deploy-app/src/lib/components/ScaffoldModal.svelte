@@ -3,6 +3,8 @@
   import Button from "./ui/Button.svelte";
   import { api } from "../api";
   import { toast } from "../toast.svelte";
+  import { confirmDialog, confirmDiscard } from "../confirm.svelte";
+  import { errText } from "../errors";
   import {
     templates, generateCompose, generateDockerfile, generateDockerignore,
     generateSharedCompose, generateSharedTraefik, generateSharedInitDb,
@@ -60,11 +62,29 @@
     sharedCompose: false, sharedTraefik: false, sharedInitDb: false,
   });
   let loaded = $state(false);
+  let loadError = $state<string | null>(null);
   let busy = $state(false);
+  /// What each editor held when it was loaded or last saved — used to tell
+  /// whether closing would throw work away.
+  let baseline = $state<Record<FileKey, string>>({
+    compose: "", dockerfile: "", dockerignore: "",
+    sharedCompose: "", sharedTraefik: "", sharedInitDb: "",
+  });
+  /// The port the generated files expose. Editable because Bishop doesn't
+  /// store it per environment; seeded from an existing compose file if it has one.
+  /* svelte-ignore state_referenced_locally */
+  let port = $state(appPort);
 
   const ctx = $derived<ScaffoldContext>({
-    appName, envName, gitRepo, domain, appPort, extraContainers,
+    appName, envName, gitRepo, domain, appPort: port, extraContainers,
   });
+
+  const dirty = $derived(!busy && loaded && files.some(f => content[f.key] !== baseline[f.key]));
+
+  async function cancel() {
+    if (dirty && !(await confirmDiscard("the edits you made to these files"))) return;
+    onClose();
+  }
 
   function defaultFor(k: FileKey, templateKind: TemplateKind): string {
     switch (k) {
@@ -111,21 +131,34 @@
   }
 
   async function load() {
+    loadError = null;
     try {
+      // Read existing files first so a port found in them seeds the defaults.
       for (const f of files) {
         const has = await hasFile(f.key);
         exists[f.key] = has;
         if (has) {
           content[f.key] = (await readExisting(f.key)) ?? "";
           touched[f.key] = true;
-        } else {
-          content[f.key] = defaultFor(f.key, kind);
         }
+      }
+      const m = /server\.port=(\d{2,5})/.exec(content.compose);
+      if (m) port = Number(m[1]);
+      for (const f of files) {
+        if (!exists[f.key]) content[f.key] = defaultFor(f.key, kind);
+        baseline[f.key] = content[f.key];
       }
       loaded = true;
     } catch (e) {
-      toast.error("Failed to load files", String(e));
+      loadError = errText(e);
     }
+  }
+
+  /// Changing the port regenerates files that haven't been edited.
+  function changePort(v: number) {
+    port = v;
+    if (!touched.compose)    content.compose = generateCompose(kind, ctx);
+    if (!touched.dockerfile) content.dockerfile = generateDockerfile(kind, ctx);
   }
 
   function changeTemplate(k: TemplateKind) {
@@ -142,10 +175,11 @@
     try {
       await writeFile(tab, content[tab]);
       exists[tab] = true;
+      baseline[tab] = content[tab];
       toast.success(`Saved ${files.find(f => f.key === tab)!.label}`);
       onSaved?.();
     } catch (e) {
-      toast.error("Save failed", String(e));
+      toast.error("Couldn't save the file", errText(e));
     } finally {
       busy = false;
     }
@@ -159,6 +193,7 @@
         if (!exists[f.key]) {
           await writeFile(f.key, content[f.key]);
           exists[f.key] = true;
+          baseline[f.key] = content[f.key];
           saved++;
         }
       }
@@ -166,13 +201,22 @@
       onSaved?.();
       onClose();
     } catch (e) {
-      toast.error("Save failed", String(e));
+      toast.error("Couldn't save the files", errText(e));
     } finally {
       busy = false;
     }
   }
 
-  function resetToTemplate() {
+  async function resetToTemplate() {
+    if (content[tab] !== defaultFor(tab, kind)) {
+      const ok = await confirmDialog.ask({
+        title: "Start this file over?",
+        message: "Your edits to this file will be replaced with Bishop's default version. (Nothing is saved to disk until you press Save.)",
+        confirmLabel: "Replace with default",
+        destructive: true,
+      });
+      if (!ok) return;
+    }
     content[tab] = defaultFor(tab, kind);
     touched[tab] = false;
   }
@@ -193,7 +237,8 @@
           target.selectionStart = target.selectionEnd = start + 1 + indent.length;
         });
       }
-    } else if (e.key === "Tab") {
+    } else if (e.key === "Tab" && !e.shiftKey) {
+      // Tab indents. Shift+Tab is left alone so keyboard users can leave the editor.
       e.preventDefault();
       const { value, selectionStart: start, selectionEnd: end } = target;
       content[tab] = value.slice(0, start) + "  " + value.slice(end);
@@ -210,11 +255,11 @@
   $effect(() => { load(); });
 </script>
 
-<Modal title="Scaffold deployment files — {appName}" wide {onClose}>
+<Modal title="Deployment files — {appName}" wide {onClose} {dirty}>
   <div class="flex h-[70vh]">
     <!-- Left column: template picker + file list -->
     <div class="w-64 shrink-0 border-r border-border bg-card flex flex-col overflow-auto">
-      <div class="px-4 pt-4 pb-2 text-[10px] font-semibold uppercase tracking-widest text-muted">App stack</div>
+      <div class="px-4 pt-4 pb-2 text-[10px] font-semibold uppercase tracking-widest text-muted">What kind of app is it?</div>
       <div class="px-2 space-y-0.5">
         {#each templates as t (t.kind)}
           <button
@@ -229,7 +274,20 @@
         {/each}
       </div>
 
-      <div class="px-4 pt-5 pb-2 text-[10px] font-semibold uppercase tracking-widest text-muted">App files</div>
+      <div class="px-4 pt-3 pb-1">
+        <label class="block text-[11px] text-muted" for="scaffold-port">Port your app listens on</label>
+        <input
+          id="scaffold-port"
+          type="number"
+          min="1"
+          max="65535"
+          class="mt-1 w-24 h-8 rounded-md border border-input bg-background px-2 text-xs font-mono"
+          value={port}
+          onchange={(e) => changePort(Number((e.currentTarget as HTMLInputElement).value) || 3000)}
+        />
+      </div>
+
+      <div class="px-4 pt-4 pb-2 text-[10px] font-semibold uppercase tracking-widest text-muted">Your app's files</div>
       <div class="px-2 space-y-0.5">
         {#each appFiles as f (f.key)}
           <button
@@ -246,8 +304,7 @@
       </div>
 
       <div class="px-4 pt-5 pb-2 text-[10px] font-semibold uppercase tracking-widest text-muted">
-        Shared infrastructure
-        <span class="font-normal normal-case tracking-normal text-muted/70">· same across apps</span>
+        Shared by all apps on the server
       </div>
       <div class="px-2 space-y-0.5">
         {#each sharedFiles as f (f.key)}
@@ -266,8 +323,8 @@
 
       <div class="mt-auto p-3 border-t border-border">
         <div class="text-[11px] text-muted leading-snug">
-          Files marked <span class="text-warn">new</span> don't exist yet. Save individually, or
-          use "Create all missing" below to write them all with defaults.
+          Files marked <span class="text-warn">new</span> don't exist yet. Save them one at a time, or
+          use "Create all missing" below to write them all with these defaults.
         </div>
       </div>
     </div>
@@ -283,27 +340,36 @@
           class="text-[11px] text-muted hover:text-foreground underline underline-offset-4"
           onclick={resetToTemplate}
           disabled={busy}
-          title="Discard edits and regenerate from the default template"
-        >reset to template</button>
+          title="Discard edits and go back to Bishop's default version of this file"
+        >start over from default</button>
       </div>
 
-      {#if !loaded}
-        <div class="flex-1 flex items-center justify-center text-xs text-muted">Loading…</div>
+      {#if loadError}
+        <div class="flex-1 flex flex-col items-center justify-center gap-3 p-6 text-center" role="alert">
+          <div class="text-sm font-medium">Couldn't read the project's files</div>
+          <div class="text-xs text-muted max-w-sm">{loadError}</div>
+          <Button size="sm" variant="outline" onclick={load}>Try again</Button>
+        </div>
+      {:else if !loaded}
+        <div class="flex-1 flex items-center justify-center text-xs text-muted" role="status">Loading…</div>
       {:else}
         <textarea
-          class="flex-1 w-full resize-none bg-background text-foreground font-mono text-[12px] leading-[18px] px-4 py-3 outline-none focus:outline-none border-0"
+          class="flex-1 w-full resize-none bg-background text-foreground font-mono text-[12px] leading-[18px] px-4 py-3 outline-none border-0 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/60"
           bind:value={content[tab]}
           oninput={() => (touched[tab] = true)}
           onkeydown={onKeydown}
           spellcheck="false"
           aria-label={files.find(f => f.key === tab)?.label}
         ></textarea>
+        <div class="px-4 py-1 border-t border-border text-[10px] text-muted">
+          Tab indents. Press Shift+Tab to move out of the editor.
+        </div>
       {/if}
     </div>
   </div>
 
   {#snippet footer()}
-    <Button size="sm" variant="outline" onclick={onClose} disabled={busy}>Cancel</Button>
+    <Button size="sm" variant="outline" onclick={cancel} disabled={busy}>Cancel</Button>
     <Button size="sm" variant="outline" onclick={saveCurrent} disabled={busy || !loaded}>
       Save {files.find(f => f.key === tab)?.label}
     </Button>

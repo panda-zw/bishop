@@ -1,18 +1,23 @@
 <script lang="ts">
   import Sidebar from "./lib/components/Sidebar.svelte";
   import Dashboard from "./lib/components/Dashboard.svelte";
+  import MonitorPage from "./lib/components/MonitorPage.svelte";
+  import { monitor } from "./lib/monitor.svelte";
   import CommandPalette from "./lib/components/CommandPalette.svelte";
   import SettingsModal from "./lib/components/SettingsModal.svelte";
   import InitWizard from "./lib/components/InitWizard.svelte";
   import OnboardingWizard from "./lib/components/OnboardingWizard.svelte";
   import Toaster from "./lib/components/Toaster.svelte";
   import ConfirmDialog from "./lib/components/ConfirmDialog.svelte";
+  import PromptDialog from "./lib/components/PromptDialog.svelte";
   import TaskModal from "./lib/components/TaskModal.svelte";
   import BackgroundTasksBar from "./lib/components/BackgroundTasksBar.svelte";
   import TerminalPanel from "./lib/components/TerminalPanel.svelte";
   import NetworkBanner from "./lib/components/NetworkBanner.svelte";
   import UpdateBanner from "./lib/components/UpdateBanner.svelte";
   import { network } from "./lib/network.svelte";
+  import { confirmDialog } from "./lib/confirm.svelte";
+  import { promptDialog } from "./lib/prompt.svelte";
   import { updater } from "./lib/updater.svelte";
   import { app } from "./lib/stores.svelte";
   import { dashActions } from "./lib/stores.svelte";
@@ -27,6 +32,21 @@
   import { onMount } from "svelte";
 
   let probeHandle: ReturnType<typeof setInterval> | null = null;
+
+  const ONBOARDING_KEY = "bishop-onboarding-dismissed";
+  function onboardingDismissed(): boolean {
+    try { return localStorage.getItem(ONBOARDING_KEY) === "1"; } catch { return false; }
+  }
+  function closeOnboarding() {
+    try { localStorage.setItem(ONBOARDING_KEY, "1"); } catch {}
+    dashActions.showOnboarding = false;
+  }
+
+  /// Background polling is pointless while the window is hidden or the
+  /// network is down — it only queues SSH calls that will time out.
+  function shouldPoll() {
+    return !document.hidden && network.online;
+  }
 
   /// Push a one-line status summary to the tray tooltip whenever the underlying
   /// state changes. The tooltip is visible when the user hovers the tray icon.
@@ -43,15 +63,22 @@
     theme.apply();
     const unlisteners: Array<() => void> = [];
     (async () => {
-      try {
-        app.projects = await api.listProjects();
-        if (app.projects[0]) app.selectProject(app.projects[0]);
-        // First-run: no projects ever configured → open onboarding. The user
-        // can always dismiss via "Skip for now" and reopen from Settings.
-        if (app.projects.length === 0) dashActions.showOnboarding = true;
-      } catch (e) { console.error(e); }
+      const loaded = await app.loadProjects();
+      if (loaded) {
+        const first = app.projects.find(p => !p.error) ?? app.projects[0];
+        if (first) app.selectProject(first);
+        // First-run: no projects configured and the tour wasn't dismissed → open
+        // onboarding. "Skip for now" is remembered; reopen from the palette.
+        if (app.projects.length === 0 && !onboardingDismissed()) dashActions.showOnboarding = true;
+      } else {
+        toast.error("Couldn't read your projects", app.loadError ?? undefined);
+      }
       app.probeAll();
-      probeHandle = setInterval(() => app.probeAll(), 30000);
+      monitor.start();
+      probeHandle = setInterval(() => { if (shouldPoll()) void app.probeAll(); }, 30000);
+      const onVisible = () => { if (shouldPoll()) void app.probeAll(); };
+      document.addEventListener("visibilitychange", onVisible);
+      unlisteners.push(() => document.removeEventListener("visibilitychange", onVisible));
       await hosts.refresh();
       // Seed the tray with the current state.
       api.refreshTray().catch(() => {});
@@ -105,23 +132,33 @@
     };
   });
 
+  /// True when the key event came from somewhere the user is typing text —
+  /// except the terminal, whose hidden textarea is not a "form field" for our
+  /// purposes (⌘ shortcuts must keep working there).
+  function isTextEntry(t: HTMLElement | null): boolean {
+    if (!t) return false;
+    if (t.closest(".xterm")) return false;
+    return t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable;
+  }
+
   function onKey(e: KeyboardEvent) {
-    const mod = e.metaKey || e.ctrlKey;
-    if (!mod) return;
+    // ⌘ only. Ctrl+K/J/B/\ and friends belong to the shell inside the terminal.
+    if (!e.metaKey || e.ctrlKey || e.altKey) return;
+    // A confirm/prompt dialog owns the keyboard while it's open.
+    if (confirmDialog.pending || promptDialog.pending) return;
 
     const k = e.key.toLowerCase();
 
-    // App-control shortcuts — always fire, even when focus is inside a terminal
-    // or an input. These manipulate panels/sidebar/palette, not text.
+    // App-control shortcuts — fire even when focus is inside a terminal or an
+    // input. These manipulate panels/sidebar/palette, not text.
     if (k === "k") { e.preventDefault(); palette.toggle(); return; }
     if (k === "j") { e.preventDefault(); terminals.toggle(); return; }
     if (k === "b") { e.preventDefault(); app.toggleSidebar(); return; }
     if (k === "\\") { e.preventDefault(); terminals.toggleMaximize(); return; }
+    if (k === "0") { e.preventDefault(); app.openMonitor(); return; }
 
-    // Everything below manipulates a modal/action tied to dashboard focus —
-    // suppress when the user is typing so we don't hijack text input.
-    const t = e.target as HTMLElement | null;
-    if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+    // Everything below acts on the dashboard — don't hijack real text fields.
+    if (isTextEntry(e.target as HTMLElement | null)) return;
 
     if (k === "d") { e.preventDefault(); dashActions.deploy(); return; }
     if (k === "r") { e.preventDefault(); dashActions.restart(); return; }
@@ -134,13 +171,10 @@
         const tab = terminals.tabs[Number(k) - 1];
         if (tab) { e.preventDefault(); terminals.setActive(tab.id); return; }
       }
-    }
-
-    // ⌘1-9 — switch environment by index within the active project.
-    if (/^[1-9]$/.test(k) && app.activeProject) {
-      const idx = Number(k) - 1;
-      const env = app.activeProject.remotes[idx];
-      if (env) { e.preventDefault(); app.selectEnv(env); }
+      if (app.activeProject) {
+        const env = app.activeProject.remotes[Number(k) - 1];
+        if (env) { e.preventDefault(); app.selectEnv(env); }
+      }
     }
   }
 
@@ -149,15 +183,21 @@
 
     if (app.activeProject && app.activeEnv) {
       out.push(
-        { id: "deploy",  label: `Deploy → ${app.activeEnv.name}`, hint: "⌘D", group: "actions", run: () => dashActions.deploy() },
+        {
+          id: "deploy",
+          label: dashActions.deploying
+            ? `Deploying to ${app.activeEnv.name}… (view progress)`
+            : `Deploy → ${app.activeEnv.name}`,
+          hint: "⌘D", group: "actions", run: () => dashActions.deploy(),
+        },
         { id: "restart", label: `Restart app on ${app.activeEnv.name}`, hint: "⌘R", group: "actions", run: () => dashActions.restart() },
-        { id: "env",     label: `Env vars — ${app.activeEnv.name}`, hint: "⌘E", group: "actions", run: () => dashActions.openEnv() },
+        { id: "env",     label: `App settings — ${app.activeEnv.name}`, hint: "⌘E", group: "actions", run: () => dashActions.openEnv() },
         { id: "history", label: `Deploy history — ${app.activeEnv.name}`, group: "actions", run: () => dashActions.openHistory() },
         { id: "check",   label: `Health check — ${app.activeEnv.name}`, group: "actions", run: () => dashActions.runCheck() },
         { id: "term",    label: `Terminal — ${app.activeEnv.name}`, hint: "⌘T", group: "actions", run: () => dashActions.openTerminal() },
-        { id: "setup-server", label: `Set up server — ${app.activeEnv.name}`, group: "setup", run: () => dashActions.runStep("setup-server") },
-        { id: "setup-app",    label: `Set up app — ${app.activeEnv.name}`,    group: "setup", run: () => dashActions.runStep("setup-app") },
-        { id: "scaffold",     label: `Scaffold deployment files — ${app.activeProject.name}`, group: "setup", run: () => dashActions.openScaffold("compose") },
+        { id: "setup-server", label: `Prepare server — ${app.activeEnv.name}`, group: "setup", run: () => dashActions.runStep("setup-server") },
+        { id: "setup-app",    label: `Prepare app on server — ${app.activeEnv.name}`,    group: "setup", run: () => dashActions.runStep("setup-app") },
+        { id: "scaffold",     label: `Create or edit deployment files — ${app.activeProject.name}`, group: "setup", run: () => dashActions.openScaffold("compose") },
       );
     }
 
@@ -175,9 +215,10 @@
     }
 
     out.push(
+      { id: "monitor", label: "Monitoring: all apps and servers", hint: "⌘0", group: "app", run: () => app.openMonitor() },
       { id: "settings", label: "Settings", group: "app", run: () => dashActions.openSettings() },
-      { id: "init", label: "Setup new project", group: "app", run: () => dashActions.openInit() },
-      { id: "onboarding", label: "Take the onboarding tour", group: "app", run: () => { dashActions.showOnboarding = true; } },
+      { id: "init", label: "Set up a project", group: "app", run: () => dashActions.openInit() },
+      { id: "onboarding", label: "Take the guided tour", group: "app", run: () => { dashActions.showOnboarding = true; } },
     );
 
     // Local terminal actions — always first in the terminals group.
@@ -238,8 +279,12 @@
 <div class="h-full flex border-t border-border">
   <Sidebar />
   <main class="flex-1 flex flex-col overflow-hidden min-w-0">
-    <div class="flex-1 flex flex-col overflow-hidden min-h-0 {terminals.maximized ? 'hidden' : ''}">
-      <Dashboard />
+    <div class="flex-1 flex flex-col overflow-hidden min-h-0 {terminals.maximized && terminals.open ? 'hidden' : ''}">
+      {#if app.view === "monitor"}
+        <MonitorPage />
+      {:else}
+        <Dashboard />
+      {/if}
     </div>
     <TerminalPanel />
   </main>
@@ -249,6 +294,7 @@
 <NetworkBanner />
 <Toaster />
 <ConfirmDialog />
+<PromptDialog />
 <TaskModal />
 <BackgroundTasksBar />
 
@@ -261,5 +307,5 @@
 {/if}
 
 {#if dashActions.showOnboarding}
-  <OnboardingWizard onClose={() => (dashActions.showOnboarding = false)} />
+  <OnboardingWizard onClose={closeOnboarding} />
 {/if}

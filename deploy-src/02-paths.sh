@@ -22,6 +22,34 @@ DATA_DIRS=""
 AUTO_SECRETS=""
 DOMAIN_TEMPLATES=""
 
-if [ -f "$CONFIG_FILE" ]; then
+# Quote a value for writing into .deploy/config (sourced as bash): single
+# quotes keep `${DOMAIN}`, `$` and backticks literal.
+sh_quote() {
+  local s=${1//\'/\'\\\'\'}
+  printf "'%s'" "$s"
+}
+
+# Format a value for an app .env file, which docker compose reads as data
+# (never as shell). Plain values are written as they are. Compose would
+# expand `$VAR` and drop a ` #comment` in unquoted values, so values with
+# `$` or `#`, or with spaces at either end, are single-quoted, which compose
+# keeps literal (a value that itself contains `'` is left as is).
+dotenv_value() {
+  local v="$1"
+  case "$v" in
+    *\'*) ;;
+    *'$'*|*'#'*|' '*|*' ') v="'${v}'" ;;
+  esac
+  printf '%s' "$v"
+}
+
+load_config() {
+  [ -f "$CONFIG_FILE" ] || return 0
+  # Older configs wrote DOMAIN_TEMPLATES in double quotes, so `${DOMAIN}`
+  # expands while sourcing (and aborts under `set -u`). Define it as its own
+  # literal placeholder for the duration of the source.
+  local DOMAIN='${DOMAIN}'
   set -a; source "$CONFIG_FILE"; set +a
-fi
+}
+
+load_config

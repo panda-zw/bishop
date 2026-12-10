@@ -29,7 +29,8 @@ pub fn resolve(app: &AppHandle, project_dir: &Path) -> Result<PathBuf> {
 }
 
 /// Copy the bundled deploy script into the project root and mark it executable.
-/// Overwrites if a file is already present at the target path.
+/// A different script already there (e.g. one the user customised) is kept
+/// as `deploy.bak`; the write itself is atomic.
 #[tauri::command]
 pub fn install_deploy_script(app: AppHandle, project_path: String) -> Result<String, String> {
     let project_dir = PathBuf::from(&project_path);
@@ -38,17 +39,11 @@ pub fn install_deploy_script(app: AppHandle, project_path: String) -> Result<Str
     }
     let src = bundled_path(&app).map_err(|e| format!("{:#}", e))?;
     let dst = project_dir.join("deploy");
-    std::fs::copy(&src, &dst).map_err(|e| format!("copy failed: {}", e))?;
-
-    #[cfg(unix)]
+    let bytes = std::fs::read(&src).map_err(|e| format!("read {}: {}", src.display(), e))?;
+    if let Some(bak) = crate::fsutil::write_with_backup(&dst, &bytes, Some(0o755))
+        .map_err(|e| format!("copy failed: {}", e))?
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&dst)
-            .map_err(|e| format!("stat failed: {}", e))?
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&dst, perms)
-            .map_err(|e| format!("chmod failed: {}", e))?;
+        tracing::info!("kept the previous deploy script as {}", bak.display());
     }
 
     Ok(dst.to_string_lossy().to_string())

@@ -19,7 +19,7 @@ Fragments are concatenated in filename order:
 - `00-header.sh` — shebang, CLI usage block, `set -euo pipefail`
 - `01-colors.sh` — ANSI colors + `info` / `warn` / `error` / `ask` helpers
 - `02-paths.sh` — `SCRIPT_DIR` / `CONFIG_FILE` / project-config defaults
-- `03-prompts.sh` — input cache + `prompt_*` / `confirm` / `pick_option` / `pick_environment`
+- `03-prompts.sh` — input cache + `prompt_*` / `confirm` / `pick_option`
 - `04-remote.sh` — `parse_remote` + the `remote` / `remote_check` SSH wrappers
 - `99-main.sh` — scaffolding generators, command implementations, arg parsing, dispatch
 

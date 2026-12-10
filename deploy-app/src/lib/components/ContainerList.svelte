@@ -3,7 +3,6 @@
   import Skeleton from "./ui/Skeleton.svelte";
   import Button from "./ui/Button.svelte";
   import { dashActions } from "../stores.svelte";
-  import { tasks } from "../tasks.svelte";
   import type { Container } from "../types";
 
   interface Props {
@@ -13,16 +12,18 @@
     onToggle: (name: string) => void;
     onRestart?: (name: string) => void;
     restartingName?: string | null;
+    /// The server couldn't be reached (and there's nothing cached to show).
+    unreachable?: boolean;
+    onRetry?: () => void;
   }
   let {
     containers, selected, loading = false, onToggle, onRestart, restartingName = null,
+    unreachable = false, onRetry,
   }: Props = $props();
 
   // A deploy that's mid-flight changes the meaning of "empty" — not "broken",
-  // just "containers will show up in ~60s". Check the task store directly.
-  const deployInFlight = $derived(
-    tasks.running.some(t => t.kind === "deploy")
-  );
+  // just "containers will show up in ~60s". Only this environment's deploy counts.
+  const deployInFlight = $derived(dashActions.deploying);
 </script>
 
 <div class="border border-border rounded-lg overflow-hidden divide-y divide-border bg-card">
@@ -66,14 +67,29 @@
           <button
             class="text-[11px] text-muted hover:text-foreground opacity-0 group-hover:opacity-100 focus-visible:opacity-100 disabled:opacity-50 transition
               focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 rounded px-1.5 py-0.5"
-            disabled={restartingName === c.name}
+            disabled={restartingName === c.name || dashActions.deploying}
             onclick={(e) => { e.stopPropagation(); onRestart(c.name); }}
             aria-label="Restart {c.name}"
           >{restartingName === c.name ? "…" : "restart"}</button>
         {/if}
       </div>
     {:else}
-      {#if deployInFlight}
+      {#if unreachable}
+        <div class="flex flex-col items-center text-center px-4 py-8 gap-3">
+          <div class="w-8 h-8 rounded-lg border border-border bg-background flex items-center justify-center">
+            <svg viewBox="0 0 24 24" class="w-4 h-4 text-warn" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v4m0 4h.01M10.3 4.3 2.6 18a2 2 0 0 0 1.7 3h15.4a2 2 0 0 0 1.7-3L13.7 4.3a2 2 0 0 0-3.4 0Z"/>
+            </svg>
+          </div>
+          <div class="space-y-1">
+            <div class="text-sm font-medium">Can't see this server right now</div>
+            <div class="text-xs text-muted max-w-[300px] leading-relaxed">
+              Bishop couldn't connect, so it doesn't know what's running. This isn't the same as "nothing is deployed".
+            </div>
+          </div>
+          {#if onRetry}<Button size="sm" variant="outline" onclick={onRetry}>Try again</Button>{/if}
+        </div>
+      {:else if deployInFlight}
         <div class="flex flex-col items-center text-center px-4 py-8 gap-3">
           <div class="w-8 h-8 rounded-full border-2 border-border border-t-primary animate-spin" aria-hidden="true"></div>
           <div class="space-y-1">
@@ -92,9 +108,9 @@
             </svg>
           </div>
           <div class="space-y-1">
-            <div class="text-sm font-medium">No deploys yet on this environment</div>
+            <div class="text-sm font-medium">Nothing is running here yet</div>
             <div class="text-xs text-muted max-w-[260px] leading-relaxed">
-              Once you deploy, every container running on the server will show up here with live status + logs.
+              Once you deploy, the pieces of your app (called containers) show up here with their live status and logs.
             </div>
           </div>
           <Button size="sm" onclick={() => dashActions.deploy()}>Deploy now</Button>
