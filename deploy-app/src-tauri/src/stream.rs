@@ -65,10 +65,6 @@ impl Coalescer {
         self.deadline
     }
 
-    pub fn is_due(&self, now: Instant) -> bool {
-        self.deadline.map(|d| now >= d).unwrap_or(false)
-    }
-
     pub fn take(&mut self) -> Option<Vec<u8>> {
         self.deadline = None;
         if self.buf.is_empty() { None } else { Some(std::mem::take(&mut self.buf)) }
@@ -296,8 +292,6 @@ mod tests {
         c.push(b"a", t);
         c.push(b"b", t + Duration::from_millis(10));
         assert_eq!(c.deadline(), Some(t + Duration::from_millis(16)));
-        assert!(!c.is_due(t + Duration::from_millis(15)));
-        assert!(c.is_due(t + Duration::from_millis(16)));
         assert_eq!(c.take().unwrap(), b"ab");
     }
 
