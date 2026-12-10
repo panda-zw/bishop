@@ -109,6 +109,7 @@ pub fn run() {
                     .show(|_| {});
             }
             tray::init(app.handle())?;
+            std::thread::spawn(commands::paste::prune_local_pastes);
             Ok(())
         })
         .on_window_event(|window, event| {
