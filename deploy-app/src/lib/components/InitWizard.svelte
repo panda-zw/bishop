@@ -11,6 +11,7 @@
   import { confirmDialog, confirmDiscard } from "../confirm.svelte";
   import { errText, rawError } from "../errors";
   import { getSavedAcmeEmail, saveAcmeEmail, isValidEmail } from "../acme";
+  import { defaultAppName } from "../appname";
 
   interface Props { onClose: () => void }
   let { onClose }: Props = $props();
@@ -39,8 +40,7 @@
   // suggest an app name straight away.
   $effect(() => {
     if (projectPath && !appName) {
-      const base = projectPath.split("/").filter(Boolean).pop()?.toLowerCase().replace(/_/g, "-") ?? "app";
-      appName = envName === "production" ? base : `${base}-${envName}`;
+      appName = defaultAppName(projectPath, envName);
     }
   });
 
@@ -94,8 +94,7 @@
     if (typeof p === "string") {
       projectPath = p;
       if (!appName) {
-        const base = p.split("/").pop()!.toLowerCase().replace(/_/g, "-");
-        appName = envName === "production" ? base : `${base}-${envName}`;
+        appName = defaultAppName(p, envName);
       }
     }
   }

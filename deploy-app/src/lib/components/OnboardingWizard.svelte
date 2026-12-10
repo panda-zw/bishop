@@ -18,6 +18,7 @@
   import { api, type SshTestResult } from "../api";
   import { tasks } from "../tasks.svelte";
   import { toast } from "../toast.svelte";
+  import { defaultAppName } from "../appname";
   import Modal from "./Modal.svelte";
   import Button from "./ui/Button.svelte";
   import Input from "./ui/Input.svelte";
@@ -90,8 +91,7 @@
   /// Auto-fill appName from the project folder + env name on the way into step 4.
   function deriveAppName() {
     if (appName) return;
-    const base = projectPath.split("/").pop()?.toLowerCase().replace(/_/g, "-") ?? "app";
-    appName = envName === "production" ? base : `${base}-${envName}`;
+    appName = defaultAppName(projectPath, envName);
   }
 
   // ---------- step 2 ----------

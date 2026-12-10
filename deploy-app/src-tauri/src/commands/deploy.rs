@@ -172,11 +172,16 @@ pub async fn restart_service(project_path: String, env: String, service: String)
     // backtick in a value as a shell command on the server. Compose reads the
     // project's `.env` itself for interpolation, and services get it through
     // their `env_file`.
+    // Recreate rather than `docker compose restart`: a plain restart reuses
+    // the container, so values changed in .env (the env editor restarts the
+    // app on close) never took effect. APP_VERSION is set as deploy does, so
+    // an image tag of ${APP_VERSION} still resolves.
     let svc = shell_quote(&service);
     let app_dir = &environment.app_dir;
     let cmd = format!(
-        "cd {dir} && docker compose -f docker-compose.prod.yml restart -- {svc}",
+        "cd {dir} && APP_VERSION={ver} docker compose -f docker-compose.prod.yml up -d --no-deps --force-recreate -- {svc}",
         dir = shell_quote(app_dir),
+        ver = shell_quote(&environment.name),
         svc = svc,
     );
     ssh::exec(&environment.ssh_user, &environment.ssh_host, &cmd).await
