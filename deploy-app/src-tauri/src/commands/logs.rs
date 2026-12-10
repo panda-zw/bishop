@@ -39,7 +39,7 @@ pub async fn start_log_stream(
 
     let app_handle = app.clone();
     tokio::spawn(async move {
-        let streaming = match ssh::spawn_stream(&user, &host, &cmd) {
+        let streaming = match ssh::spawn_stream(&user, &host, &ssh::SshOpts::default(), &cmd) {
             Ok(c) => c,
             Err(e) => {
                 let _ = app_handle.emit(&event, format!("[error: {}]", e));

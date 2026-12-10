@@ -161,7 +161,7 @@ pub async fn start_deploy(
         // recognize the failure shape. Emits *before* the `done` event so the
         // frontend can stage the banner before marking the task finished.
         if !ok && !cancelled {
-            if let Some(err) = errors::match_error(&log) {
+            if let Some(err) = errors::match_log_error(&log) {
                 audit::audit("deploy.error_matched", serde_json::json!({
                     "deploy_id": deploy_id,
                     "code": err.code,

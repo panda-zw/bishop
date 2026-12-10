@@ -68,10 +68,7 @@ impl TerminalTarget {
             Ok(())
         }
 
-        let mut args: Vec<String> = Vec::new();
-        args.push("-o".into()); args.push("BatchMode=yes".into());
-        args.push("-o".into()); args.push("ConnectTimeout=10".into());
-        args.push("-o".into()); args.push("ServerAliveInterval=30".into());
+        let mut args: Vec<String> = crate::ssh::common_options(10);
 
         if let Some(port) = self.port { args.push("-p".into()); args.push(port.to_string()); }
         if let Some(id) = &self.identity {

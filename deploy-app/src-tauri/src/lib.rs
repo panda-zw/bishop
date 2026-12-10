@@ -9,6 +9,7 @@ mod shell_path;
 mod ssh;
 mod tray;
 mod types;
+mod validate;
 
 use commands::check::CheckStreams;
 use commands::deploy::DeployStreams;

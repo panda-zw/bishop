@@ -109,7 +109,7 @@ pub async fn paste_file_remote(
     );
     let args = target.to_exec_args(&remote_cmd)?;
 
-    ssh::exec_with_stdin(&args, &bytes)
+    ssh::exec_with_stdin(&args, &bytes, std::time::Duration::from_secs(600))
         .await
         .map_err(|e| format!("upload to remote failed: {}", e))?;
     Ok(remote_path)
