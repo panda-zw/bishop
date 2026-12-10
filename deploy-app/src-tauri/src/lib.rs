@@ -5,6 +5,7 @@ mod db;
 mod deploy_script;
 mod errors;
 mod paths;
+mod shell_path;
 mod ssh;
 mod tray;
 mod types;
@@ -23,6 +24,10 @@ pub fn run() {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| "info".into()))
         .init();
+
+    // Apps opened from Finder get a minimal PATH without docker/op/brew
+    // tools; resolve the login shell's PATH in the background.
+    shell_path::warm();
 
     // Migrate legacy overlord/ directories before any code reads config.
     paths::migrate_legacy_dirs();

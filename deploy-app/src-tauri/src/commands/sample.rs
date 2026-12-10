@@ -50,6 +50,7 @@ pub async fn clone_sample(dest_parent: String, folder_name: String) -> Result<St
 
 async fn run_git(args: &[&str]) -> Result<(), String> {
     let output = Command::new("git")
+        .env("PATH", crate::shell_path::get())
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

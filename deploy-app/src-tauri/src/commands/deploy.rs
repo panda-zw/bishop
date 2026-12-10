@@ -76,6 +76,7 @@ pub async fn start_deploy(
     let log_buf_c = log_buf.clone();
     tokio::spawn(async move {
         let mut child = match Command::new(&script)
+            .env("PATH", crate::shell_path::get())
             .arg(&env)
             .current_dir(&project_dir)
             .env("DEPLOY_PROJECT_ROOT", &project_dir)

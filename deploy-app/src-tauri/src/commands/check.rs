@@ -47,6 +47,7 @@ pub async fn start_health_check(
     let app_handle = app.clone();
     tokio::spawn(async move {
         let mut child = match Command::new(&script)
+            .env("PATH", crate::shell_path::get())
             .arg("check")
             .arg(&env)
             .current_dir(&project_dir)

@@ -143,8 +143,8 @@ static CATALOG: Lazy<Vec<CatalogEntry>> = Lazy::new(|| vec![
     entry! {
         code: "DOCKER_NOT_INSTALLED",
         pattern: r"(?i)(docker: command not found|bash: docker: command not found|command not found: docker)",
-        message: "Docker isn't installed on the server.",
-        hint: "Run `setup-server` first — it installs Docker, Traefik, and the shared Postgres/Redis stack.",
+        message: "Docker wasn't found.",
+        hint: "If this happened while building the image, Docker isn't installed or running on this Mac: install and open Docker Desktop or OrbStack, then deploy again. If it happened on the server, run setup-server, which installs Docker, Traefik and the shared Postgres/Redis stack.",
         action: { label: "Run setup-server", kind: "run_step", payload: "setup-server" },
     },
     entry! {

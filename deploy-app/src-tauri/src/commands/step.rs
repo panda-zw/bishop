@@ -60,6 +60,7 @@ pub async fn start_cli_step(
     let app_handle = app.clone();
     tokio::spawn(async move {
         let mut child = match Command::new(&script)
+            .env("PATH", crate::shell_path::get())
             .arg(&subcommand)
             .arg(&env)
             .current_dir(&project_dir)
