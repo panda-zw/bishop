@@ -44,6 +44,15 @@ export interface Issue {
   server: string;
 }
 
+/// A readable name for any container: the Bishop app it belongs to when there
+/// is one, else its compose project and service, else its raw name.
+export function containerLabel(c: ContainerStat, owner: AppRow | undefined): { title: string; sub: string } {
+  const svc = c.service ?? c.name;
+  if (owner) return { title: `${owner.project.name} / ${owner.env.name}`, sub: svc };
+  if (c.project) return { title: c.project, sub: `${svc} · not deployed by Bishop` };
+  return { title: c.name, sub: "not deployed by Bishop" };
+}
+
 export const serverKey = (e: Environment) => `${e.ssh_user}@${e.ssh_host}`;
 const envKey = (projectPath: string, env: string) => `${projectPath}\n${env}`;
 
@@ -67,6 +76,24 @@ export function toneFor(pct: number | null, [warn, err]: readonly [number, numbe
   if (pct >= err) return "err";
   if (pct >= warn) return "warn";
   return "ok";
+}
+
+/// Docker reports CPU per core (200% = two cores flat out). As a share of
+/// the whole server it reads like the server's own CPU figure.
+export function cpuShare(raw: number | null, cores: number | null): number | null {
+  if (raw === null) return null;
+  return cores && cores > 0 ? Math.min(100, raw / cores) : raw;
+}
+
+/// How busy the server has been over the last minute, in words. Load average
+/// divided by CPU count: under 0.7 there's room to spare, over 1 work queues up.
+export function busyness(load1: number | null, cores: number | null): { word: string; tone: Tone; hint: string } | null {
+  if (load1 === null || !cores) return null;
+  const r = load1 / cores;
+  const hint = `Load ${load1.toFixed(2)} on ${cores} CPU${cores === 1 ? "" : "s"}: on average ${load1.toFixed(1)} tasks wanted a CPU over the last minute.`;
+  if (r < 0.7) return { word: "Calm", tone: "ok", hint };
+  if (r < 1) return { word: "Busy", tone: "warn", hint };
+  return { word: "Overloaded", tone: "err", hint: hint + " Work is waiting its turn, so apps may feel slow." };
 }
 
 export function fmtBytes(n: number | null): string {
@@ -110,6 +137,8 @@ function sum(xs: (number | null)[]): number | null {
 
 function createMonitor() {
   const state = $state({
+    /// Time range for every chart on the monitoring pages.
+    hours: 24 as 1 | 6 | 24,
     servers: {} as Record<string, ServerState>,
     lastDeploys: {} as Record<string, DeployRow | null>,
   });
@@ -192,6 +221,13 @@ function createMonitor() {
 
   const self = {
     get servers() { return state.servers; },
+    get hours() { return state.hours; },
+    set hours(h: 1 | 6 | 24) { state.hours = h; },
+
+    /// The Bishop app a container belongs to, if any.
+    ownerOf(server: string, c: ContainerStat): AppRow | undefined {
+      return self.apps.find(a => a.server === server && belongsTo(c, a.env.app_name));
+    },
 
     /// Start background polling (idempotent). The first round runs at once.
     start() {
@@ -217,7 +253,7 @@ function createMonitor() {
         const { tone, status } = appStatus(srv, cs, lastDeploy !== null);
         return {
           project, env, server, containers: cs, tone, status,
-          cpuPct: sum(cs.map(c => c.cpu_pct)),
+          cpuPct: cpuShare(sum(cs.map(c => c.cpu_pct)), srv?.snapshot?.cores ?? null),
           memBytes: sum(cs.map(c => c.mem_bytes)),
           lastDeploy,
         };

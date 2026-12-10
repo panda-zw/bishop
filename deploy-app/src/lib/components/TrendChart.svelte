@@ -10,12 +10,19 @@
     format: (v: number) => string;
     /// Fixed top of the y-axis (100 for percentages); otherwise fits the data.
     max?: number;
+    /// When fitting the data, never scale the axis below this, so small
+    /// wiggles don't look like spikes.
+    minTop?: number;
     hours?: number;
     height?: number;
     /// Show "24 h ago / now" and the top value.
     axis?: boolean;
+    /// Where "high" starts, drawn as a dashed amber line (e.g. 85 for 85%).
+    threshold?: number;
+    /// Explain the dashed line under the chart. Off where a shared note does it.
+    thresholdNote?: boolean;
   }
-  let { points, label, format, max, hours = 24, height = 56, axis = true }: Props = $props();
+  let { points, label, format, max, minTop = 0, hours = 24, height = 56, axis = true, threshold, thresholdNote = true }: Props = $props();
 
   const W = 300; // viewBox width; the SVG stretches to its container
   const GAP_MS = 5 * 60_000;
@@ -33,7 +40,7 @@
   const top = $derived.by(() => {
     if (max !== undefined) return max;
     const m = Math.max(0, ...valid.map(p => p.v));
-    return m > 0 ? m * 1.15 : 1;
+    return Math.max(m > 0 ? m * 1.15 : 1, minTop);
   });
 
   const x = (t: number) => ((t - start) / (now - start)) * W;
@@ -113,6 +120,9 @@
     <!-- Recessive baseline and top rule -->
     <line x1="0" x2={W} y1={height - 1} y2={height - 1} class="stroke-border" stroke-width="1" vector-effect="non-scaling-stroke" />
     <line x1="0" x2={W} y1="1" y2="1" class="stroke-border/50" stroke-width="1" stroke-dasharray="2 3" vector-effect="non-scaling-stroke" />
+    {#if threshold !== undefined && threshold <= top}
+      <line x1="0" x2={W} y1={y(threshold)} y2={y(threshold)} class="stroke-warn/60" stroke-width="1" stroke-dasharray="4 3" vector-effect="non-scaling-stroke" />
+    {/if}
     {#if path}
       <path d={path} fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke" />
     {/if}
@@ -137,7 +147,7 @@
 
   {#if axis}
     <div class="flex justify-between text-[10px] text-muted mt-1 tabular-nums">
-      <span>{hours} h ago</span>
+      <span>{hours} h ago {#if thresholdNote && threshold !== undefined && threshold <= top}<span class="text-warn/80"> · dashed line = high ({format(threshold)})</span>{/if}</span>
       {#if valid.length === 0}
         <span>No readings yet</span>
       {:else}

@@ -2,17 +2,19 @@
   import { untrack } from "svelte";
   import { api } from "../api";
   import { app, dashActions } from "../stores.svelte";
-  import { monitor, fmtBytes, fmtPct, type Tone } from "../monitor.svelte";
+  import { monitor, cpuShare, containerLabel, fmtBytes, fmtPct, LIMITS, type Tone } from "../monitor.svelte";
   import type { SamplePoint } from "../types";
   import Button from "./ui/Button.svelte";
   import TrendChart from "./TrendChart.svelte";
   import ServerCard from "./ServerCard.svelte";
+  import RangeSwitch from "./RangeSwitch.svelte";
 
   interface Props { projectPath: string; env: string }
   let { projectPath, env }: Props = $props();
 
   const row = $derived(monitor.apps.find(a => a.project.path === projectPath && a.env.name === env) ?? null);
   const server = $derived(row ? monitor.servers[row.server] ?? null : null);
+  const cores = $derived(server?.snapshot?.cores ?? null);
 
   /// Stored readings per container name.
   let history = $state<Record<string, SamplePoint[]>>({});
@@ -78,7 +80,8 @@
             {/if}
           </div>
         </div>
-        <div class="flex gap-1.5">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <RangeSwitch />
           {#if row.lastDeploy?.status === "failed"}
             <Button size="sm" variant="outline" onclick={() => openEnvPage("history")}>See failed deploy</Button>
           {/if}
@@ -99,7 +102,7 @@
               <article class="border border-border rounded-lg bg-card p-4" aria-label="Container {c.name}">
                 <div class="flex flex-wrap items-baseline justify-between gap-2 mb-3">
                   <div class="min-w-0">
-                    <h3 class="text-sm font-semibold">{c.service ?? c.name}</h3>
+                    <h3 class="text-sm font-semibold">{containerLabel(c, row).sub}</h3>
                     <p class="text-[11px] text-muted font-mono truncate">{c.name}</p>
                   </div>
                   <span class="text-xs inline-flex items-center gap-1.5 {ink[tone]}">
@@ -109,14 +112,14 @@
                 <div class="grid gap-4 sm:grid-cols-2">
                   <div>
                     <div class="flex items-baseline justify-between text-xs mb-1">
-                      <span class="text-muted">CPU, 24 h</span>
-                      <span class="font-semibold tabular-nums">{fmtPct(c.cpu_pct)}</span>
+                      <span class="text-muted">CPU (share of server), {monitor.hours} h</span>
+                      <span class="font-semibold tabular-nums">{fmtPct(cpuShare(c.cpu_pct, cores))}</span>
                     </div>
-                    <TrendChart points={pts(c.name, p => p.cpu_pct)} label="CPU" format={fmtPct} height={64} />
+                    <TrendChart points={pts(c.name, p => cpuShare(p.cpu_pct, cores))} label="CPU" format={fmtPct} minTop={25} threshold={LIMITS.cpu[0]} height={96} hours={monitor.hours} />
                   </div>
                   <div>
                     <div class="flex items-baseline justify-between text-xs mb-1">
-                      <span class="text-muted">Memory, 24 h</span>
+                      <span class="text-muted">Memory, {monitor.hours} h</span>
                       <span class="tabular-nums">
                         <span class="font-semibold">{fmtBytes(c.mem_bytes)}</span>
                         {#if c.mem_limit_bytes && c.mem_pct !== null && c.mem_pct > 0}
@@ -124,7 +127,7 @@
                         {/if}
                       </span>
                     </div>
-                    <TrendChart points={pts(c.name, p => p.mem_bytes)} label="Memory" format={fmtBytes} height={64} />
+                    <TrendChart points={pts(c.name, p => p.mem_bytes)} label="Memory" format={fmtBytes} height={96} hours={monitor.hours} />
                   </div>
                 </div>
               </article>
