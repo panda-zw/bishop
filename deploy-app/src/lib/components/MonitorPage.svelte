@@ -72,7 +72,7 @@
 {#if focus}
   <MonitorAppDetail projectPath={focus.projectPath} env={focus.env} />
 {:else}
-<div class="flex-1 overflow-auto">
+<div class="relative flex-1 overflow-auto">
   <div class="max-w-6xl mx-auto p-6 space-y-6">
     <header class="flex flex-wrap items-end justify-between gap-3">
       <div>
@@ -157,7 +157,7 @@
       <!-- Apps -->
       <section aria-labelledby="mon-apps">
         <h2 id="mon-apps" class="text-[10px] font-medium uppercase tracking-wider text-muted mb-2.5">Apps</h2>
-        <div class="border border-border rounded-lg bg-card overflow-x-auto">
+        <div class="relative border border-border rounded-lg bg-card overflow-x-auto">
           <table class="w-full text-xs">
             <thead>
               <tr class="text-left text-muted border-b border-border">

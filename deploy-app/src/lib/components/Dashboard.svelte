@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { serviceContainers } from "../containers";
   import { app, dashActions } from "../stores.svelte";
   import { api } from "../api";
   import type { Container, DeployRow } from "../types";
@@ -76,10 +77,11 @@
     if (error && containers.length === 0) return { tone: "err", text: "Can't reach the server" };
     if (loading && containers.length === 0) return { tone: "muted", text: "Checking…" };
     if (containers.length === 0) return { tone: "muted", text: "Nothing running yet" };
-    const up = containers.filter(c => c.state === "running" && c.health !== "unhealthy").length;
-    if (up === containers.length) return { tone: "ok", text: "Running" };
+    const services = serviceContainers(containers);
+    const up = services.filter(c => c.state === "running" && c.health !== "unhealthy").length;
+    if (up === services.length) return { tone: "ok", text: "Running" };
     if (up === 0) return { tone: "err", text: "Down" };
-    return { tone: "warn", text: `${up} of ${containers.length} running` };
+    return { tone: "warn", text: `${up} of ${services.length} running` };
   });
   // A deploy that finished after the settings were saved recreated the app
   // container, so the saved settings are live now.

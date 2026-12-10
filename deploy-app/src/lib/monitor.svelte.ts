@@ -3,6 +3,7 @@
 /// things that need attention.
 
 import { api } from "./api";
+import { serviceContainers } from "./containers";
 import { app } from "./stores.svelte";
 import { network } from "./network.svelte";
 import { explainError } from "./errors";
@@ -138,6 +139,7 @@ function appStatus(srv: ServerState | undefined, cs: ContainerStat[], deployed: 
   if (srv.error) return { tone: "err", status: "Server unreachable" };
   if (!srv.snapshot!.docker_ok) return { tone: "err", status: "Docker isn't responding" };
   if (cs.length === 0) return deployed ? { tone: "err", status: "No containers" } : { tone: "muted", status: "Not deployed yet" };
+  cs = serviceContainers(cs);
   const restarting = cs.filter(c => c.state === "restarting");
   if (restarting.length) return { tone: "err", status: `${restarting.map(c => c.service ?? c.name).join(", ")} keeps restarting` };
   const unhealthy = cs.filter(c => c.health === "unhealthy");

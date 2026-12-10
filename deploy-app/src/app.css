@@ -95,6 +95,11 @@
 
 html, body, #app { height: 100%; }
 
+/* Bishop is an app window, not a web page: the window itself never scrolls
+   (each pane scrolls on its own). Without this, anything that sticks out,
+   even an invisible screen-reader label, lets the whole UI slide up. */
+html, body { overflow: clip; overscroll-behavior: none; }
+
 html {
   font-family:
     "Geist Variable", "Geist", ui-sans-serif, system-ui,

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isFinishedJob } from "../containers";
   import StatusDot from "./StatusDot.svelte";
   import Skeleton from "./ui/Skeleton.svelte";
   import Button from "./ui/Button.svelte";
@@ -59,9 +60,9 @@
               </svg>
             {/if}
           </span>
-          <StatusDot state={c.state} health={c.health} />
+          <StatusDot state={c.state} health={c.health} finished={isFinishedJob(c, containers)} />
           <span class="flex-1 font-mono text-xs truncate">{c.name}</span>
-          <span class="text-[11px] text-muted">{c.health ?? c.state}</span>
+          <span class="text-[11px] text-muted">{isFinishedJob(c, containers) ? "finished" : c.health ?? c.state}</span>
         </button>
         {#if onRestart}
           <button

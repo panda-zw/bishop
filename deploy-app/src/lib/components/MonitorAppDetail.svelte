@@ -3,7 +3,8 @@
   import { api } from "../api";
   import { app, dashActions } from "../stores.svelte";
   import { monitor, cpuShare, containerLabel, fmtBytes, fmtPct, LIMITS, type Tone } from "../monitor.svelte";
-  import type { SamplePoint } from "../types";
+  import type { ContainerStat, SamplePoint } from "../types";
+  import { isFinishedJob } from "../containers";
   import Button from "./ui/Button.svelte";
   import TrendChart from "./TrendChart.svelte";
   import ServerCard from "./ServerCard.svelte";
@@ -37,7 +38,9 @@
   const dot: Record<Tone, string> = { ok: "bg-ok", warn: "bg-warn", err: "bg-err", muted: "bg-muted" };
   const ink: Record<Tone, string> = { ok: "text-foreground", warn: "text-warn", err: "text-err", muted: "text-muted" };
 
-  function containerTone(state: string, health: string | null): Tone {
+  function containerTone(c: ContainerStat, all: ContainerStat[]): Tone {
+    const { state, health } = c;
+    if (isFinishedJob(c, all)) return "muted";
     if (state === "running" && health !== "unhealthy") return health === "starting" ? "warn" : "ok";
     return "err";
   }
@@ -98,7 +101,7 @@
         {:else}
           <div class="space-y-3">
             {#each row.containers as c (c.name)}
-              {@const tone = containerTone(c.state, c.health)}
+              {@const tone = containerTone(c, row.containers)}
               <article class="border border-border rounded-lg bg-card p-4" aria-label="Container {c.name}">
                 <div class="flex flex-wrap items-baseline justify-between gap-2 mb-3">
                   <div class="min-w-0">
