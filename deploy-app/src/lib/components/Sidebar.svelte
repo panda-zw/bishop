@@ -2,6 +2,7 @@
   import { app, dashActions } from "../stores.svelte";
   import { api } from "../api";
   import { toast } from "../toast.svelte";
+  import { errText } from "../errors";
   import { hosts } from "../hosts.svelte";
   import { terminals } from "../terminals.svelte";
   import Button from "./ui/Button.svelte";
@@ -26,13 +27,15 @@
     if (typeof path === "string") {
       try {
         const p = await api.addProject(path);
-        app.projects = [...app.projects, p];
+        // Adding the same folder twice replaces the row instead of duplicating it.
+        app.upsertProject(p);
         app.selectProject(p);
-        app.probeOne(p.path, app.activeEnv?.name ?? (p.remotes[0]?.name ?? ""));
+        for (const env of p.remotes) void app.probeOne(p.path, env.name);
         api.refreshTray().catch(() => {});
-        toast.success(`Added ${p.name}`);
+        if (p.error) toast.warn(`Added ${p.name}, but its settings couldn't be read`, p.error);
+        else toast.success(`Added ${p.name}`);
       } catch (e) {
-        toast.error("Failed to add project", String(e));
+        toast.error("Couldn't add that folder", errText(e));
       }
     }
   }
@@ -74,12 +77,19 @@
           class="w-8 h-8 inline-flex items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50
             {isActive ? 'bg-secondary text-foreground' : 'text-muted hover:text-foreground hover:bg-secondary/60'}"
           onclick={() => app.selectProject(project)}
-          title={project.name}
-          aria-label={project.name}
+          title={project.error ? `${project.name} — needs attention: ${project.error}` : project.name}
+          aria-label={project.error ? `${project.name} (needs attention)` : project.name}
+          aria-current={isActive ? "true" : undefined}
         >
-          <svg viewBox="0 0 16 16" class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 1.5h4.5A1.5 1.5 0 0 1 14 6v5.5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5v-7Z"/>
-          </svg>
+          {#if project.error}
+            <svg viewBox="0 0 16 16" class="w-4 h-4 text-warn" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M8 2.5 14 13H2L8 2.5ZM8 6.5v3M8 11.2v.1"/>
+            </svg>
+          {:else}
+            <svg viewBox="0 0 16 16" class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 1.5h4.5A1.5 1.5 0 0 1 14 6v5.5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5v-7Z"/>
+            </svg>
+          {/if}
         </button>
       {/each}
 
@@ -116,14 +126,14 @@
       <button
         class="w-8 h-8 inline-flex items-center justify-center rounded-md text-muted hover:text-foreground hover:bg-secondary/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
         onclick={addProject}
-        title="Add project"
-        aria-label="Add project"
+        title="Open a project folder"
+        aria-label="Open a project folder"
       >+</button>
       <button
         class="w-8 h-8 inline-flex items-center justify-center rounded-md text-muted hover:text-foreground hover:bg-secondary/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
         onclick={() => dashActions.openInit()}
-        title="Setup new project"
-        aria-label="Setup new project"
+        title="Set up a project"
+        aria-label="Set up a project"
       >
         <svg viewBox="0 0 16 16" class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
           <path stroke-linecap="round" d="M8 3v10M3 8h10"/>
@@ -167,13 +177,14 @@
     <!-- Projects -->
     {#each app.projects as project (project.path)}
       {@const isActiveProject = app.activeProject?.path === project.path}
-      <div class="mb-1">
+      <div class="mb-1 group/project relative">
         <button
           class="w-full flex items-center gap-2 px-2 py-1.5 rounded-md transition-colors text-left
             {isActiveProject ? 'bg-secondary' : 'hover:bg-secondary/60'}
             focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
           onclick={() => app.selectProject(project)}
           aria-expanded={isActiveProject}
+          title={project.error ? `This project's settings couldn't be read: ${project.error}` : undefined}
         >
           <svg
             viewBox="0 0 10 10"
@@ -183,14 +194,30 @@
           >
             <path d="M3 1.5l4 3.5-4 3.5V1.5z" />
           </svg>
-          <svg viewBox="0 0 16 16" class="w-3.5 h-3.5 text-muted shrink-0" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 1.5h4.5A1.5 1.5 0 0 1 14 6v5.5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5v-7Z"/>
-          </svg>
+          {#if project.error}
+            <svg viewBox="0 0 16 16" class="w-3.5 h-3.5 text-warn shrink-0" fill="none" stroke="currentColor" stroke-width="1.5" role="img" aria-label="Needs attention">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M8 2.5 14 13H2L8 2.5ZM8 6.5v3M8 11.2v.1"/>
+            </svg>
+          {:else}
+            <svg viewBox="0 0 16 16" class="w-3.5 h-3.5 text-muted shrink-0" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 1.5h4.5A1.5 1.5 0 0 1 14 6v5.5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5v-7Z"/>
+            </svg>
+          {/if}
           <div class="flex-1 min-w-0">
             <div class="text-[13px] font-semibold leading-tight truncate {isActiveProject ? 'text-foreground' : 'text-foreground/90'}">{project.name}</div>
-            <div class="text-[10px] text-muted font-mono truncate leading-tight mt-0.5">{shortPath(project.path)}</div>
+            <div class="text-[10px] font-mono truncate leading-tight mt-0.5 {project.error ? 'text-warn' : 'text-muted'}">
+              {project.error ? "Settings couldn't be read" : shortPath(project.path)}
+            </div>
           </div>
         </button>
+        {#if project.error}
+          <button
+            type="button"
+            class="absolute right-1.5 top-1.5 text-[10px] px-1.5 py-0.5 rounded bg-card border border-border text-muted hover:text-err opacity-0 group-hover/project:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+            onclick={() => app.removeProject(project.path)}
+            aria-label="Remove {project.name} from Bishop"
+          >Remove</button>
+        {/if}
 
         {#if isActiveProject && project.remotes.length > 0}
           <ul class="mt-1 ml-[14px] border-l border-border/70 pl-2 space-y-px py-0.5">
@@ -209,6 +236,7 @@
                     {active ? 'bg-accent/10 text-foreground' : 'text-muted hover:text-foreground hover:bg-secondary/60'}
                     focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                   onclick={() => app.selectEnv(env)}
+                  aria-current={active ? "true" : undefined}
                   title={`${env.ssh_user}@${env.ssh_host} — ${tip}`}
                 >
                   {#if active}
@@ -225,10 +253,11 @@
                             : status === 'down'
                               ? 'bg-err'
                               : 'bg-muted/40 border border-border'}"
-                    aria-label={tip}
+                    role="img"
+                    aria-label="Status: {tip}"
                   ></span>
                   <span class="font-medium {active ? 'text-foreground' : ''}">{env.name}</span>
-                  <span class="ml-auto font-mono text-[10px] text-muted/80 truncate">{env.ssh_host}</span>
+                  <span class="ml-auto font-mono text-[10px] text-muted truncate">{env.ssh_host}</span>
                 </button>
               </li>
             {/each}
@@ -244,7 +273,7 @@
         onclick={() => (hostsExpanded = !hostsExpanded)}
         aria-expanded={hostsExpanded}
       >
-        {hostsExpanded ? "▾" : "▸"} Hosts
+        <span aria-hidden="true">{hostsExpanded ? "▾" : "▸"}</span> Hosts
       </button>
       <button
         class="text-muted hover:text-foreground w-5 h-5 inline-flex items-center justify-center rounded-sm"
@@ -257,7 +286,7 @@
     {#if hostsExpanded}
       {@const groups = hosts.aggregated()}
       <!-- Local shell — always available, doesn't need a saved host -->
-      <div class="px-2 pt-1 text-[9px] font-medium uppercase tracking-widest text-muted/70">Local</div>
+      <div class="px-2 pt-1 text-[10px] font-medium uppercase tracking-widest text-muted">Local</div>
       <div class="space-y-px mb-2">
         <button
           class="w-full flex items-center gap-2 px-2 py-1 text-xs rounded-md text-muted hover:text-foreground hover:bg-secondary/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
@@ -266,7 +295,7 @@
         >
           <span class="text-[11px] w-3 text-center">⌂</span>
           <span class="truncate">Local shell</span>
-          <span class="ml-auto text-[10px] text-muted/70">home</span>
+          <span class="ml-auto text-[10px] text-muted">home</span>
         </button>
         {#if app.activeProject}
           <button
@@ -281,7 +310,7 @@
       </div>
 
       {#if groups.saved.length > 0}
-        <div class="px-2 pt-1 text-[9px] font-medium uppercase tracking-widest text-muted/70">Saved</div>
+        <div class="px-2 pt-1 text-[10px] font-medium uppercase tracking-widest text-muted">Saved</div>
         <div class="space-y-px mb-2">
           {#each groups.saved as h (h.key)}
             <div class="group flex items-center">
@@ -304,7 +333,7 @@
       {/if}
 
       {#if groups.sshConfig.length > 0}
-        <div class="px-2 pt-1 text-[9px] font-medium uppercase tracking-widest text-muted/70">SSH config</div>
+        <div class="px-2 pt-1 text-[10px] font-medium uppercase tracking-widest text-muted">SSH config</div>
         <div class="space-y-px mb-2">
           {#each groups.sshConfig as h (h.key)}
             <button
@@ -314,7 +343,7 @@
             >
               <span class="w-1.5 h-1.5 rounded-full bg-muted/40 shrink-0"></span>
               <span class="truncate">{h.label}</span>
-              {#if h.meta}<span class="ml-auto text-[10px] text-muted/70 truncate">{h.meta}</span>{/if}
+              {#if h.meta}<span class="ml-auto text-[10px] text-muted truncate">{h.meta}</span>{/if}
             </button>
           {/each}
         </div>
@@ -330,10 +359,10 @@
 
   <div class="border-t border-border p-2 space-y-1">
     <Button variant="outline" size="sm" class="w-full justify-start" onclick={addProject}>
-      <span class="text-muted">+</span> Add project
+      <span class="text-muted" aria-hidden="true">+</span> Open project folder
     </Button>
     <Button variant="outline" size="sm" class="w-full justify-start" onclick={() => dashActions.openInit()}>
-      Setup new project
+      Set up a project
     </Button>
     <div class="border-t border-border/60 pt-1 mt-1">
       <Button

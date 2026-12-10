@@ -7,28 +7,45 @@ export interface ConfirmOptions {
 }
 
 interface PendingConfirm extends ConfirmOptions {
+  id: number;
   resolve: (ok: boolean) => void;
 }
 
+/// Confirmation dialogs are queued: a second `ask()` while one is showing waits
+/// its turn instead of replacing (and orphaning) the first promise.
 function createConfirm() {
-  const state = $state<{ pending: PendingConfirm | null }>({ pending: null });
+  const state = $state<{ queue: PendingConfirm[] }>({ queue: [] });
+  let seq = 0;
 
   return {
-    get pending() { return state.pending; },
+    get pending(): PendingConfirm | null { return state.queue[0] ?? null; },
 
     ask(opts: ConfirmOptions): Promise<boolean> {
       return new Promise<boolean>((resolve) => {
-        state.pending = { ...opts, resolve };
+        state.queue = [...state.queue, { ...opts, id: ++seq, resolve }];
       });
     },
 
     answer(ok: boolean) {
-      if (!state.pending) return;
-      state.pending.resolve(ok);
-      state.pending = null;
+      const head = state.queue[0];
+      if (!head) return;
+      state.queue = state.queue.slice(1);
+      head.resolve(ok);
     },
   };
 }
 
 export const confirmDialog = createConfirm();
 export type ConfirmStore = ReturnType<typeof createConfirm>;
+
+/// Standard "you have unsaved edits" question, used by modals before they
+/// throw work away.
+export function confirmDiscard(what = "your changes"): Promise<boolean> {
+  return confirmDialog.ask({
+    title: "Discard unsaved changes?",
+    message: `If you close now, ${what} will be lost.`,
+    confirmLabel: "Discard",
+    cancelLabel: "Keep editing",
+    destructive: true,
+  });
+}
