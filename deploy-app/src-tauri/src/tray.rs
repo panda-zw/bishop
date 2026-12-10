@@ -21,15 +21,22 @@
 //!   Hide
 //!   Quit  (⌘Q)
 //!
-//! Item IDs encode the action so `on_menu_event` can dispatch:
-//!   show / hide / quit                                 — handled in Rust
-//!   open-project:<path>                                — emit event
-//!   open-env:<path>::<env>                             — emit event
-//!   connect-host:<id>                                  — emit event (saved host)
-//!   connect-alias:<alias>                              — emit event (ssh_config)
+//! Fixed items use the ids show / hide / quit. Every other item's id is
+//! `act:<generation>:<index>` into the action table built with the menu, so
+//! paths and aliases containing `:` or `::` can't be mis-split, and a click
+//! on a stale menu (built before the last rebuild) is ignored. Actions:
+//!   OpenProject(path)       → `tray:open-project`
+//!   OpenEnv(path, env)      → `tray:open-env`
+//!   ConnectHost(id)         → `tray:connect-host` (saved host)
+//!   ConnectAlias(alias)     → `tray:connect-alias` (ssh_config)
+//!
+//! The menu is rebuilt on `refresh_tray` and whenever the main window gains
+//! focus, so edits made outside the app (ssh config, moved projects) show up.
 
 use crate::commands::hosts;
 use crate::config::{project, store};
+use once_cell::sync::Lazy;
+use parking_lot::Mutex;
 use std::path::PathBuf;
 use tauri::{
     image::Image,
@@ -92,7 +99,8 @@ fn rounded_tray_icon() -> Result<Image<'static>, Box<dyn std::error::Error>> {
 
 /// Build the tray on app setup. Registers a tray with id "main" and initial menu.
 pub fn init(app: &AppHandle) -> tauri::Result<()> {
-    let menu = build_menu(app)?;
+    let (menu, actions) = build_menu(app)?;
+    actions.install();
 
     // Fall back to the window icon if rounding fails — better a square icon
     // than no tray at all.
@@ -119,15 +127,66 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+enum TrayAction {
+    OpenProject(String),
+    OpenEnv(String, String),
+    ConnectHost(String),
+    ConnectAlias(String),
+}
+
+/// Actions of the current menu, and the generation they belong to.
+static ACTIONS: Lazy<Mutex<(u64, Vec<TrayAction>)>> = Lazy::new(|| Mutex::new((0, Vec::new())));
+
+/// Collects the actions of a menu being built.
+struct ActionTable {
+    generation: u64,
+    actions: Vec<TrayAction>,
+}
+
+impl ActionTable {
+    fn new() -> Self {
+        let generation = ACTIONS.lock().0 + 1;
+        Self { generation, actions: Vec::new() }
+    }
+
+    fn id(&mut self, action: TrayAction) -> String {
+        self.actions.push(action);
+        format!("act:{}:{}", self.generation, self.actions.len() - 1)
+    }
+
+    fn install(self) {
+        *ACTIONS.lock() = (self.generation, self.actions);
+    }
+}
+
+fn lookup_action(id: &str) -> Option<TrayAction> {
+    let rest = id.strip_prefix("act:")?;
+    let (generation, index) = rest.split_once(':')?;
+    let generation: u64 = generation.parse().ok()?;
+    let index: usize = index.parse().ok()?;
+    let table = ACTIONS.lock();
+    if table.0 != generation {
+        return None;
+    }
+    table.1.get(index).cloned()
+}
+
+/// Rebuild the tray menu from the current settings and ssh config.
+pub fn refresh(app: &AppHandle) -> tauri::Result<()> {
+    let (menu, actions) = build_menu(app)?;
+    if let Some(tray) = app.tray_by_id("main") {
+        tray.set_menu(Some(menu))?;
+        actions.install();
+    }
+    Ok(())
+}
+
 /// Tauri command — frontend can ask us to rebuild the menu after projects or
 /// saved hosts change.
 #[tauri::command]
 pub fn refresh_tray(app: AppHandle) -> Result<(), String> {
-    let menu = build_menu(&app).map_err(|e| format!("{}", e))?;
-    if let Some(tray) = app.tray_by_id("main") {
-        tray.set_menu(Some(menu)).map_err(|e| format!("{}", e))?;
-    }
-    Ok(())
+    refresh(&app).map_err(|e| format!("{}", e))
 }
 
 /// Tauri command — frontend can update the tooltip with a live status summary.
@@ -143,37 +202,35 @@ fn dispatch_event(app: &AppHandle, id: &str) {
     match id {
         "show" => show_window(app),
         "hide" => hide_window(app),
+        // Goes through RunEvent::ExitRequested, which asks first when a
+        // deploy is still running.
         "quit" => app.exit(0),
-        _ if id.starts_with("open-project:") => {
-            let path = &id["open-project:".len()..];
+        _ => {
+            let Some(action) = lookup_action(id) else { return };
             show_window(app);
-            let _ = app.emit("tray:open-project", path.to_string());
-        }
-        _ if id.starts_with("open-env:") => {
-            let rest = &id["open-env:".len()..];
-            if let Some((path, env)) = rest.split_once("::") {
-                show_window(app);
-                let _ = app.emit("tray:open-env", serde_json::json!({
-                    "project_path": path, "env": env,
-                }));
+            match action {
+                TrayAction::OpenProject(path) => {
+                    let _ = app.emit("tray:open-project", path);
+                }
+                TrayAction::OpenEnv(path, env) => {
+                    let _ = app.emit("tray:open-env", serde_json::json!({
+                        "project_path": path, "env": env,
+                    }));
+                }
+                TrayAction::ConnectHost(host_id) => {
+                    let _ = app.emit("tray:connect-host", host_id);
+                }
+                TrayAction::ConnectAlias(alias) => {
+                    let _ = app.emit("tray:connect-alias", alias);
+                }
             }
         }
-        _ if id.starts_with("connect-host:") => {
-            let host_id = &id["connect-host:".len()..];
-            show_window(app);
-            let _ = app.emit("tray:connect-host", host_id.to_string());
-        }
-        _ if id.starts_with("connect-alias:") => {
-            let alias = &id["connect-alias:".len()..];
-            show_window(app);
-            let _ = app.emit("tray:connect-alias", alias.to_string());
-        }
-        _ => { /* unknown id — ignore */ }
     }
 }
 
-fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+fn build_menu(app: &AppHandle) -> tauri::Result<(Menu<tauri::Wry>, ActionTable)> {
     let menu = Menu::new(app)?;
+    let mut actions = ActionTable::new();
 
     // ---- Projects (grouped submenus) ----
     // An unreadable settings file is reported by list_projects in the window;
@@ -190,7 +247,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         // First item: open project in window
         let open_item = MenuItem::with_id(
             app,
-            format!("open-project:{}", path),
+            actions.id(TrayAction::OpenProject(path.clone())),
             "Open in Bishop",
             true,
             None::<&str>,
@@ -201,8 +258,8 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         for env in &proj.remotes {
             let item = MenuItem::with_id(
                 app,
-                format!("open-env:{}::{}", path, env.name),
-                &format!("{}  —  {}@{}", env.name, env.ssh_user, env.ssh_host),
+                actions.id(TrayAction::OpenEnv(path.clone(), env.name.clone())),
+                format!("{}  —  {}@{}", env.name, env.ssh_user, env.ssh_host),
                 true,
                 None::<&str>,
             )?;
@@ -224,7 +281,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
             let label = format!("{}  —  {}@{}", host.label, host.user, host.host);
             let item = MenuItem::with_id(
                 app,
-                format!("connect-host:{}", host.id),
+                actions.id(TrayAction::ConnectHost(host.id.clone())),
                 &label,
                 true,
                 None::<&str>,
@@ -241,7 +298,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         for h in ssh_hosts.iter().take(50) {
             let item = MenuItem::with_id(
                 app,
-                format!("connect-alias:{}", h.alias),
+                actions.id(TrayAction::ConnectAlias(h.alias.clone())),
                 &h.alias,
                 true,
                 None::<&str>,
@@ -264,10 +321,10 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     menu.append(&PredefinedMenuItem::separator(app)?)?;
     menu.append(&quit)?;
 
-    Ok(menu)
+    Ok((menu, actions))
 }
 
-fn show_window(app: &AppHandle) {
+pub fn show_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
         let _ = win.set_focus();
@@ -291,5 +348,33 @@ fn toggle_window(app: &AppHandle) {
                 let _ = win.unminimize();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn action_ids_survive_colons_and_ignore_stale_menus() {
+        let mut t = ActionTable::new();
+        let a = t.id(TrayAction::OpenEnv("/Users/me/a::b:c".into(), "staging".into()));
+        let b = t.id(TrayAction::ConnectAlias("host:22".into()));
+        t.install();
+        match lookup_action(&a) {
+            Some(TrayAction::OpenEnv(p, e)) => {
+                assert_eq!(p, "/Users/me/a::b:c");
+                assert_eq!(e, "staging");
+            }
+            other => panic!("{:?}", other),
+        }
+        assert!(matches!(lookup_action(&b), Some(TrayAction::ConnectAlias(x)) if x == "host:22"));
+        // A newer menu invalidates ids from the old one.
+        let mut t2 = ActionTable::new();
+        t2.id(TrayAction::ConnectHost("x".into()));
+        t2.install();
+        assert!(lookup_action(&a).is_none());
+        assert!(lookup_action("show").is_none());
+        assert!(lookup_action("act:zz:1").is_none());
     }
 }

@@ -20,6 +20,48 @@ use commands::metrics::MetricsStreams;
 use commands::step::StepStreams;
 use commands::terminal::TerminalSessions;
 use db::Db;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tauri::{Manager, RunEvent};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+/// Set once the user agreed to quit while deploys were running.
+static QUIT_CONFIRMED: AtomicBool = AtomicBool::new(false);
+/// A "quit anyway?" dialog is on screen.
+static QUIT_PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Handle an exit request: if deploy/check/setup scripts are running, ask
+/// first (and keep running unless the user agrees). Returns true when the
+/// exit should be prevented for now.
+fn confirm_exit(app: &tauri::AppHandle, code: Option<i32>) -> bool {
+    let restarting = code == Some(tauri::RESTART_EXIT_CODE);
+    if restarting || QUIT_CONFIRMED.load(Ordering::SeqCst) || runner::running_count() == 0 {
+        return false;
+    }
+    if !QUIT_PROMPT_OPEN.swap(true, Ordering::SeqCst) {
+        tray::show_window(app);
+        let handle = app.clone();
+        let n = runner::running_count();
+        let detail = if n == 1 {
+            "Quitting stops it, and it may leave the server half-updated.".to_string()
+        } else {
+            format!("{} tasks are running. Quitting stops them, and may leave servers half-updated.", n)
+        };
+        app.dialog()
+            .message(detail)
+            .title("A deploy is still running. Quit anyway?")
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancelCustom("Quit".into(), "Keep running".into()))
+            .show(move |quit| {
+                QUIT_PROMPT_OPEN.store(false, Ordering::SeqCst);
+                if quit {
+                    QUIT_CONFIRMED.store(true, Ordering::SeqCst);
+                    handle.exit(0);
+                }
+            });
+    }
+    true
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -36,6 +78,12 @@ pub fn run() {
     paths::migrate_legacy_dirs();
 
     tauri::Builder::default()
+        // Must be the first plugin: a second launch hands over to the running
+        // instance (which shows its window) and exits, so two trays never
+        // share the DB and settings.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            tray::show_window(app);
+        }))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
@@ -44,17 +92,40 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
+            // Never panic on a bad history DB: move it aside or fall back to
+            // memory, and tell the user.
+            let opened = Db::open_or_recover();
+            match opened.db.mark_interrupted() {
+                Ok(n) if n > 0 => tracing::info!("marked {} unfinished deploys as interrupted", n),
+                Ok(_) => {}
+                Err(e) => tracing::warn!("couldn't mark unfinished deploys: {:#}", e),
+            }
+            app.manage(opened.db);
+            if let Some(warning) = opened.warning {
+                app.dialog()
+                    .message(warning)
+                    .title("Deploy history")
+                    .kind(MessageDialogKind::Warning)
+                    .show(|_| {});
+            }
             tray::init(app.handle())?;
             Ok(())
         })
         .on_window_event(|window, event| {
-            // On close-request, hide the window instead of quitting so the tray
-            // stays useful. Quit via tray menu or ⌘Q.
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == "main" {
+            match event {
+                // On close-request, hide the window instead of quitting so the
+                // tray stays useful. Quit via tray menu or ⌘Q.
+                tauri::WindowEvent::CloseRequested { api, .. } if window.label() == "main" => {
                     let _ = window.hide();
                     api.prevent_close();
                 }
+                // Pick up projects/hosts/ssh-config changes made elsewhere.
+                tauri::WindowEvent::Focused(true) if window.label() == "main" => {
+                    if let Err(e) = tray::refresh(window.app_handle()) {
+                        tracing::warn!("tray refresh failed: {}", e);
+                    }
+                }
+                _ => {}
             }
         })
         .manage(LogStreams::default())
@@ -63,7 +134,6 @@ pub fn run() {
         .manage(StepStreams::default())
         .manage(TerminalSessions::default())
         .manage(MetricsStreams::default())
-        .manage(Db::open().expect("failed to open history DB"))
         .invoke_handler(tauri::generate_handler![
             commands::projects::list_projects,
             commands::projects::add_project,
@@ -128,6 +198,20 @@ pub fn run() {
             commands::paste::paste_file_local,
             commands::paste::paste_file_remote,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| match event {
+            RunEvent::ExitRequested { api, code, .. } => {
+                if confirm_exit(app, code) {
+                    api.prevent_exit();
+                }
+            }
+            // Scripts run in their own process groups, so they'd outlive the
+            // app: stop them (SIGTERM, then SIGKILL after a short grace).
+            RunEvent::Exit => runner::kill_all_blocking(Duration::from_millis(1500)),
+            // Clicking the Dock icon while the window is hidden shows it.
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen { .. } => tray::show_window(app),
+            _ => {}
+        });
 }
