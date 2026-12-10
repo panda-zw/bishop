@@ -11,6 +11,7 @@ mod shell_path;
 mod ssh;
 mod stream;
 mod tray;
+mod quit_guard;
 mod types;
 mod validate;
 
@@ -110,6 +111,7 @@ pub fn run() {
                     .show(|_| {});
             }
             tray::init(app.handle())?;
+            quit_guard::install(app.handle());
             std::thread::spawn(commands::paste::prune_local_pastes);
             Ok(())
         })

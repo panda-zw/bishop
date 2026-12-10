@@ -697,6 +697,7 @@ dependencies = [
  "dirs 5.0.1",
  "image",
  "libc",
+ "objc2",
  "once_cell",
  "parking_lot",
  "portable-pty",
