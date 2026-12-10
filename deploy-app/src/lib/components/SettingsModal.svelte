@@ -8,6 +8,7 @@
   import { toast } from "../toast.svelte";
   import Modal from "./Modal.svelte";
   import Button from "./ui/Button.svelte";
+  import { monitor } from "../monitor.svelte";
 
   interface Props { onClose: () => void }
   let { onClose }: Props = $props();
@@ -101,6 +102,31 @@
     </section>
 
     <section class="space-y-2.5">
+      <h3 class="text-xs font-semibold uppercase tracking-wider text-muted">Alerts</h3>
+      <label class="flex items-start gap-3 cursor-pointer">
+        <button
+          type="button"
+          role="switch"
+          aria-checked={monitor.alertsOn}
+          aria-labelledby="alerts-label"
+          aria-describedby="alerts-desc"
+          class="mt-0.5 relative w-8 h-[18px] rounded-full shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50
+            {monitor.alertsOn ? 'bg-accent' : 'bg-secondary border border-border'}"
+          onclick={() => (monitor.alertsOn = !monitor.alertsOn)}
+        >
+          <span class="absolute top-[2px] w-3.5 h-3.5 rounded-full bg-white shadow transition-[left] {monitor.alertsOn ? 'left-[16px]' : 'left-[2px]'}" aria-hidden="true"></span>
+        </button>
+        <span>
+          <span id="alerts-label" class="text-sm block">Tell me when an app goes down</span>
+          <span id="alerts-desc" class="text-xs text-muted block mt-0.5 leading-relaxed">
+            A macOS notification when an app stops or keeps restarting, a server can't be reached, or a disk is
+            nearly full, and again when it's fixed. Only while Bishop is open (the menu bar counts).
+          </span>
+        </span>
+      </label>
+    </section>
+
+    <section class="space-y-2.5">
       <h3 class="text-xs font-semibold uppercase tracking-wider text-muted">Appearance</h3>
       <div class="flex gap-2">
         <Button size="sm" variant={theme.current === 'dark' ? 'default' : 'outline'} onclick={() => theme.set('dark')}>Dark</Button>
@@ -120,6 +146,7 @@
         <kbd class="font-mono text-muted">⌘J</kbd><span>Toggle terminal panel</span>
         <kbd class="font-mono text-muted">⌘\</kbd><span>Maximize / restore terminal</span>
         <kbd class="font-mono text-muted">⌘1–9</kbd><span>Switch terminal tab (or environment)</span>
+        <kbd class="font-mono text-muted">⌘0</kbd><span>Monitoring</span>
       </div>
     </section>
 

@@ -163,6 +163,7 @@ pub fn run() {
             commands::metrics::stop_metrics,
             commands::monitor::monitor_server,
             commands::monitor::monitor_history,
+            commands::monitor::monitor_alert,
             commands::onepassword::op_status,
             commands::onepassword::op_read,
             commands::init_project::init_project,

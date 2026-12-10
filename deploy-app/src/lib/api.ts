@@ -57,6 +57,8 @@ export const api = {
     invoke<void>("stop_metrics", { streamId }),
   monitorServer: (projectPath: string, env: string) =>
     invoke<ServerSnapshot>("monitor_server", { projectPath, env }),
+  monitorAlert: (title: string, body: string) =>
+    invoke<boolean>("monitor_alert", { title, body }),
   monitorHistory: (server: string, container?: string | null, hours?: number) =>
     invoke<SamplePoint[]>("monitor_history", { server, container: container ?? null, hours: hours ?? null }),
   testSsh: (user: string, host: string, port?: number | null, identityFile?: string | null) =>

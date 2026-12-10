@@ -323,6 +323,29 @@ pub fn monitor_history(
         .map_err(|e| format!("{:#}", e))
 }
 
+/// Alert the user about a monitoring change. When Bishop is the window in
+/// front this does nothing and returns false, so the page shows its own
+/// message instead; otherwise it posts a macOS notification and returns true.
+#[tauri::command]
+pub fn monitor_alert(app: tauri::AppHandle, title: String, body: String) -> bool {
+    use tauri::Manager;
+    use tauri_plugin_notification::NotificationExt;
+    let in_front = app
+        .get_webview_window("main")
+        .map(|w| matches!((w.is_visible(), w.is_focused()), (Ok(true), Ok(true))))
+        .unwrap_or(false);
+    if in_front {
+        return false;
+    }
+    // Keep it short: macOS truncates long notification text anyway.
+    let clip = |s: &str, n: usize| if s.chars().count() > n { format!("{}…", s.chars().take(n).collect::<String>()) } else { s.to_string() };
+    if let Err(e) = app.notification().builder().title(clip(&title, 80)).body(clip(&body, 200)).show() {
+        tracing::warn!("monitoring notification failed: {}", e);
+        return false;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

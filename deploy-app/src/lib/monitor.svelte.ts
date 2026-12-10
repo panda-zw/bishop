@@ -6,7 +6,17 @@ import { api } from "./api";
 import { app } from "./stores.svelte";
 import { network } from "./network.svelte";
 import { explainError } from "./errors";
+import { tasks } from "./tasks.svelte";
+import { toast } from "./toast.svelte";
 import type { ContainerStat, DeployRow, Environment, Project, ServerSnapshot } from "./types";
+
+/// A problem must show up on this many checks in a row before it alerts, so a
+/// single dropped connection or a container mid-restart stays quiet.
+const ALERT_AFTER = 2;
+const ALERTS_KEY = "bishop-alert-when-down";
+
+/// Something worth interrupting for, identified by `key` so it alerts once.
+interface Alertable { key: string; title: string; body: string; recovered: string }
 
 /// Poll intervals: quick while someone is looking at the monitoring page.
 const FAST_MS = 15_000;
@@ -143,6 +153,13 @@ function createMonitor() {
     lastDeploys: {} as Record<string, DeployRow | null>,
   });
   const inFlight = new Set<string>();
+  /// Consecutive checks each problem has been seen on.
+  const streak = new Map<string, number>();
+  /// Problems the user has been told about and not yet told are fixed.
+  const alerted = new Map<string, Alertable>();
+  let alertsOn = true;
+  try { alertsOn = localStorage.getItem(ALERTS_KEY) !== "0"; } catch {}
+  const alertsState = $state({ on: alertsOn });
   let timer: ReturnType<typeof setTimeout> | null = null;
   let started = false;
 
@@ -206,6 +223,87 @@ function createMonitor() {
     for (const k of Object.keys(state.servers)) if (!seen.has(k)) delete state.servers[k];
     jobs.push(refreshDeploys());
     await Promise.all(jobs);
+    checkAlerts();
+  }
+
+  /// The current problems worth an alert: apps down, servers unreachable or
+  /// without Docker, disks nearly full. Apps being deployed are left out,
+  /// since their containers restart on purpose.
+  function alertables(): Alertable[] {
+    const out: Alertable[] = [];
+    const badServers = new Set<string>();
+    for (const srv of Object.values(state.servers)) {
+      if (srv.error) {
+        badServers.add(srv.key);
+        out.push({ key: `reach:${srv.key}`, title: `Can't reach ${srv.host}`, body: `${srv.error} Apps on this server may be down.`, recovered: `${srv.host} is reachable again` });
+      } else if (srv.snapshot && !srv.snapshot.docker_ok) {
+        badServers.add(srv.key);
+        out.push({ key: `docker:${srv.key}`, title: `Docker stopped on ${srv.host}`, body: "Bishop can't list containers there. Apps on this server may be down.", recovered: `Docker is responding on ${srv.host} again` });
+      }
+      const d = srv.snapshot ? diskPct(srv.snapshot) : null;
+      if (d !== null && d >= LIMITS.disk[1]) {
+        out.push({ key: `disk:${srv.key}`, title: `${srv.host} disk is ${fmtPct(d)} full`, body: "Deploys and databases fail when the disk fills up. Free some space soon.", recovered: `${srv.host} has disk space again (${fmtPct(d)})` });
+      }
+    }
+    for (const a of self.apps) {
+      if (a.tone !== "err" || badServers.has(a.server)) continue;
+      if (tasks.isDeploying(a.project.path, a.env.name)) continue;
+      const name = `${a.project.name} / ${a.env.name}`;
+      out.push({ key: `app:${a.project.path}\n${a.env.name}`, title: `${name} is down`, body: `${a.status}. Open Bishop's Monitoring page for details.`, recovered: `${name} is back up` });
+    }
+    return out;
+  }
+
+  /// Is the subject of an alert confirmed fixed, gone from Bishop, or not
+  /// known yet? Only "healthy" earns a "back up" notice.
+  function verdict(key: string): "healthy" | "gone" | "unknown" {
+    const [kind, rest] = [key.slice(0, key.indexOf(":")), key.slice(key.indexOf(":") + 1)];
+    if (kind === "app") {
+      const a = self.apps.find(x => `${x.project.path}\n${x.env.name}` === rest);
+      if (!a) return "gone";
+      if (tasks.isDeploying(a.project.path, a.env.name)) return "unknown";
+      return a.tone === "ok" || a.tone === "warn" ? "healthy" : "unknown";
+    }
+    const srv = state.servers[rest];
+    if (!srv) return "gone";
+    if (srv.error || !srv.snapshot) return "unknown";
+    if (kind === "docker") return srv.snapshot.docker_ok ? "healthy" : "unknown";
+    if (kind === "disk") {
+      const d = diskPct(srv.snapshot);
+      return d !== null && d < LIMITS.disk[1] ? "healthy" : "unknown";
+    }
+    return "healthy"; // reach: it answered
+  }
+
+  async function tell(title: string, body: string, tone: "error" | "success") {
+    let shown = false;
+    try { shown = await api.monitorAlert(title, body); } catch {}
+    // Bishop is in front (or the notification failed): say it in the app.
+    if (!shown) {
+      if (tone === "error") toast.error(title, body);
+      else toast.success(title, body);
+    }
+  }
+
+  function checkAlerts() {
+    const now = alertables();
+    const seen = new Set(now.map(a => a.key));
+    for (const a of now) {
+      const n = (streak.get(a.key) ?? 0) + 1;
+      streak.set(a.key, n);
+      if (n >= ALERT_AFTER && !alerted.has(a.key)) {
+        alerted.set(a.key, a);
+        if (alertsState.on) void tell(a.title, a.body, "error");
+      }
+    }
+    for (const key of [...streak.keys()]) if (!seen.has(key)) streak.delete(key);
+    for (const [key, a] of [...alerted]) {
+      if (seen.has(key)) continue;
+      const v = verdict(key);
+      if (v === "unknown") continue; // e.g. the app's server is unreachable: no news yet
+      alerted.delete(key);
+      if (v === "healthy" && alertsState.on) void tell(a.recovered, "Bishop's latest check found it working.", "success");
+    }
   }
 
   function schedule() {
@@ -222,6 +320,13 @@ function createMonitor() {
   const self = {
     get servers() { return state.servers; },
     get hours() { return state.hours; },
+
+    /// Alert (macOS notification, or an in-app message) when something goes down.
+    get alertsOn() { return alertsState.on; },
+    set alertsOn(v: boolean) {
+      alertsState.on = v;
+      try { localStorage.setItem(ALERTS_KEY, v ? "1" : "0"); } catch {}
+    },
     set hours(h: 1 | 6 | 24) { state.hours = h; },
 
     /// The Bishop app a container belongs to, if any.
