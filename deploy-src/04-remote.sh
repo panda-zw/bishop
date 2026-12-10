@@ -97,6 +97,79 @@ parse_remote() {
 }
 
 # ---------------------------------------------------------------------------
+# GitHub repo + DNS helpers
+# ---------------------------------------------------------------------------
+
+# owner/repo of the project's GitHub `origin`, lowercased: GHCR only accepts
+# lowercase image names, so ghcr.io/Org/Repo is rejected. Prints nothing
+# when there is no origin. Returns 2 (printing nothing) when origin isn't a
+# github.com repository.
+github_repo() {
+  local url repo
+  url=$(git -C "$SCRIPT_DIR" remote get-url origin 2>/dev/null) || return 0
+  [ -n "$url" ] || return 0
+  case "$url" in
+    https://github.com/*|http://github.com/*) repo="${url#*://github.com/}" ;;
+    https://*@github.com/*) repo="${url#*@github.com/}" ;;
+    git@github.com:*) repo="${url#git@github.com:}" ;;
+    ssh://git@github.com/*) repo="${url#ssh://git@github.com/}" ;;
+    *) return 2 ;;
+  esac
+  repo="${repo%/}"
+  repo="${repo%.git}"
+  case "$repo" in
+    */*/*|/*|*/|"") return 2 ;;
+    *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/-]*) return 2 ;;
+    */*) ;;
+    *) return 2 ;;
+  esac
+  printf '%s' "$repo" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz'
+}
+
+# The origin URL for messages, without credentials embedded in it.
+github_origin_url() {
+  git -C "$SCRIPT_DIR" remote get-url origin 2>/dev/null | sed -E 's#//[^/@]*@#//#' || true
+}
+
+# Error for an origin that isn't on github.com.
+not_github_error() {
+  error "The git remote 'origin' ($(github_origin_url)) isn't a github.com repository. Images are pushed to GitHub Container Registry as ghcr.io/<owner>/<repo>, so origin must point at GitHub."
+}
+
+# Is $1 a dotted IPv4 address?
+is_ipv4() {
+  case "$1" in
+    ""|*[!0123456789.]*|.*|*.|*..*) return 1 ;;
+  esac
+  local dots="${1//[!.]/}"
+  [ "${#dots}" -eq 3 ]
+}
+
+# First IPv4 address $1 resolves to (CNAMEs skipped), or nothing. Returns 2
+# when dig isn't installed. `|| true`: no answer is not an error under
+# pipefail.
+resolve_ipv4() {
+  command -v dig >/dev/null 2>&1 || return 2
+  local ip
+  for ip in $(dig +short "$1" 2>/dev/null || true); do
+    if is_ipv4 "$ip"; then
+      printf '%s' "$ip"
+      return 0
+    fi
+  done
+  return 0
+}
+
+# IPv4 address of the SSH host: itself when it's already an address.
+ssh_host_ipv4() {
+  if is_ipv4 "$SSH_HOST"; then
+    printf '%s' "$SSH_HOST"
+  else
+    resolve_ipv4 "$SSH_HOST" || true
+  fi
+}
+
+# ---------------------------------------------------------------------------
 # SSH helpers
 # ---------------------------------------------------------------------------
 

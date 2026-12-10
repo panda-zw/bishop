@@ -43,7 +43,9 @@ export const templates: TemplateOption[] = [
 // ---------------------------------------------------------------------------
 
 function image(ctx: ScaffoldContext, suffix = ""): string {
-  const repo = ctx.gitRepo ?? "your-org/your-repo";
+  // GHCR only accepts lowercase image names; the CLI pushes the lowercased
+  // owner/repo too.
+  const repo = (ctx.gitRepo ?? "your-org/your-repo").toLowerCase();
   return `ghcr.io/${repo}${suffix}:${ctx.envName}`;
 }
 

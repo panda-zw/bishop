@@ -783,11 +783,15 @@ cmd_init() {
   if [ -n "$APP_DOMAIN" ]; then
     require_valid_remote_part "domain" "$APP_DOMAIN" "your answer"
     # Check DNS
-    local resolved_ip=$(dig +short "$APP_DOMAIN" 2>/dev/null | head -1)
-    if [ "$resolved_ip" = "$SSH_HOST" ]; then
+    local resolved_ip="" dns_rc=0 host_ip
+    resolved_ip=$(resolve_ipv4 "$APP_DOMAIN") || dns_rc=$?
+    host_ip=$(ssh_host_ipv4)
+    if [ "$dns_rc" -eq 2 ]; then
+      warn "dig isn't installed, so the DNS check was skipped. Make sure ${APP_DOMAIN} points to ${SSH_HOST}."
+    elif [ -n "$resolved_ip" ] && [ "$resolved_ip" = "$host_ip" ]; then
       info "DNS verified: ${APP_DOMAIN} → ${SSH_HOST}"
     elif [ -n "$resolved_ip" ]; then
-      warn "DNS mismatch: ${APP_DOMAIN} → ${resolved_ip} (expected ${SSH_HOST})"
+      warn "DNS mismatch: ${APP_DOMAIN} → ${resolved_ip} (expected ${host_ip:-$SSH_HOST})"
       warn "SSL certificates won't work until DNS is correct"
     else
       warn "${APP_DOMAIN} does not resolve yet. SSL will work once DNS propagates."
@@ -1267,13 +1271,14 @@ cmd_setup_app() {
   fi
 
   # --- Auto-detect GitHub repo ---
-  local git_repo=""
-  git_repo=$(git remote get-url origin 2>/dev/null \
-    | sed -E 's|^https://github\.com/||; s|^git@github\.com:||; s|\.git$||' \
-  ) || true
+  # (lowercased: it's used in ghcr.io image names)
+  local git_repo="" repo_rc=0
+  git_repo=$(github_repo) || repo_rc=$?
   if [ -n "$git_repo" ]; then
     apply_var "GITHUB_REPOSITORY" "$git_repo"
     info "Detected GitHub repo: ${git_repo}"
+  elif [ "$repo_rc" -eq 2 ]; then
+    warn "The git remote 'origin' isn't on github.com, so GITHUB_REPOSITORY can't be filled in. Deploys push images to ghcr.io and need a GitHub origin."
   fi
 
   # --- Prompt for remaining unfilled values ---
@@ -1454,12 +1459,13 @@ cmd_deploy() {
   fi
 
   # --- Detect GitHub repo for image name ---
-  local git_repo=""
-  git_repo=$(git remote get-url origin 2>/dev/null \
-    | sed -E 's|^https://github\.com/||; s|^git@github\.com:||; s|\.git$||' \
-  ) || true
+  # (lowercased: GHCR rejects image names with capitals)
+  local git_repo="" repo_rc=0
+  git_repo=$(github_repo) || repo_rc=$?
 
-  if [ -z "$git_repo" ]; then
+  if [ "$repo_rc" -eq 2 ]; then
+    not_github_error
+  elif [ -z "$git_repo" ]; then
     error "Cannot detect GitHub repo from git remote. Make sure origin is set."
   fi
 
@@ -1822,13 +1828,13 @@ cmd_setup_github() {
   echo -e "${BOLD}4. Verify${NC}"
   echo ""
 
-  local git_repo=""
-  git_repo=$(git remote get-url origin 2>/dev/null \
-    | sed -E 's|^https://github\.com/||; s|^git@github\.com:||; s|\.git$||' \
-  ) || true
+  local git_repo="" repo_rc=0
+  git_repo=$(github_repo) || repo_rc=$?
 
   if [ -n "$git_repo" ]; then
     info "Your images will be pushed to: ghcr.io/${git_repo}"
+  elif [ "$repo_rc" -eq 2 ]; then
+    warn "The git remote 'origin' ($(github_origin_url)) isn't on github.com. Deploys need a GitHub origin to push to ghcr.io."
   fi
 
   # -------------------------------------------------------------------------
@@ -2036,12 +2042,15 @@ cmd_check() {
     echo -e "${BOLD}Domain & SSL${NC}"
 
     # DNS resolution
-    local resolved_ip
-    resolved_ip=$(dig +short "$APP_DOMAIN" 2>/dev/null | head -1)
-    if [ "$resolved_ip" = "$SSH_HOST" ]; then
+    local resolved_ip="" dns_rc=0 host_ip
+    resolved_ip=$(resolve_ipv4 "$APP_DOMAIN") || dns_rc=$?
+    host_ip=$(ssh_host_ipv4)
+    if [ "$dns_rc" -eq 2 ]; then
+      check_warn "DNS: skipped (dig isn't installed on this machine)"
+    elif [ -n "$resolved_ip" ] && [ "$resolved_ip" = "$host_ip" ]; then
       check_pass "DNS: ${APP_DOMAIN} → ${SSH_HOST}"
     elif [ -n "$resolved_ip" ]; then
-      check_fail "DNS: ${APP_DOMAIN} → ${resolved_ip} (expected ${SSH_HOST})"
+      check_fail "DNS: ${APP_DOMAIN} → ${resolved_ip} (expected ${host_ip:-$SSH_HOST})"
     else
       check_fail "DNS: ${APP_DOMAIN} does not resolve"
     fi
