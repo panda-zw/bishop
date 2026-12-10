@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { stripAnsi } from "../ansi";
   import { untrack } from "svelte";
   import { api } from "../api";
   import type { DeployRow } from "../types";
@@ -103,8 +104,7 @@
   }
 
   // Strip ANSI escapes from historical logs, same as DeployModal.
-  const ansiRe = /\x1b\[[0-9;]*m/g;
-  function clean(s: string | null) { return (s ?? "").replace(ansiRe, ""); }
+  function clean(s: string | null) { return stripAnsi(s ?? ""); }
 
   // Only the props should re-run this; load() reads and writes `rows`, so it
   // runs untracked or it would retrigger itself forever.

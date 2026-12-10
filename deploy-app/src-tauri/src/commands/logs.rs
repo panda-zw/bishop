@@ -108,15 +108,8 @@ pub(crate) async fn run_ssh_stream(
         Some(s) if s.success() => StreamEnd { ok: true, message: Some("The stream ended.".into()) },
         other => {
             let last: Vec<String> = tail.lock().iter().cloned().collect();
-            let message = if last.is_empty() {
-                match other.and_then(|s| s.code()) {
-                    Some(c) => format!("The stream stopped (exit code {}).", c),
-                    None => "The stream stopped.".to_string(),
-                }
-            } else {
-                last.join("\n")
-            };
-            StreamEnd { ok: false, message: Some(message) }
+            let code = other.and_then(|s| s.code());
+            StreamEnd { ok: false, message: Some(stop_reason(&last, code)) }
         }
     }
 }
@@ -170,6 +163,33 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", escaped)
 }
 
+/// Why a log stream stopped, in a sentence. The reason is in ssh's own
+/// messages (the `[stderr] ` lines); the app's last log lines aren't the
+/// reason, so they're left out.
+fn stop_reason(tail: &[String], code: Option<i32>) -> String {
+    let ssh_said = tail.iter().rev()
+        .filter_map(|l| l.strip_prefix("[stderr] "))
+        .map(str::trim)
+        .find(|l| !l.is_empty());
+    if let Some(msg) = ssh_said {
+        let host = |rest: &str| rest.split_whitespace().next().unwrap_or("").to_string();
+        if let Some(rest) = msg.strip_prefix("Shared connection to ") {
+            return format!("The connection to {} closed, often a brief network drop.", host(rest));
+        }
+        if let Some(rest) = msg.strip_prefix("Connection to ") {
+            return format!("The connection to {} closed, often a brief network drop.", host(rest));
+        }
+        if msg.contains("timed out") || msg.contains("Broken pipe") || msg.contains("reset by peer") {
+            return format!("The connection to the server was lost ({}).", msg.trim_end_matches('.'));
+        }
+        return msg.to_string();
+    }
+    match code {
+        Some(c) => format!("It stopped with exit code {}.", c),
+        None => "It stopped unexpectedly.".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,6 +200,19 @@ mod tests {
         assert!(is_ssh_noise(""));
         assert!(!is_ssh_noise("[stderr] Permission denied (publickey)."));
         assert!(!is_ssh_noise("2026-01-01T00:00:00Z app started"));
+    }
+
+    #[test]
+    fn stop_reason_uses_ssh_messages_not_app_logs() {
+        let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            stop_reason(&t(&["2026-12-10T12:40:31Z \x1b[32m[Nest] LOG", "[stderr] Shared connection to 23.88.53.150 closed."]), Some(255)),
+            "The connection to 23.88.53.150 closed, often a brief network drop.");
+        assert_eq!(stop_reason(&t(&["[stderr] Connection to example.com closed by remote host."]), Some(255)),
+            "The connection to example.com closed, often a brief network drop.");
+        assert_eq!(stop_reason(&t(&["just app output"]), Some(1)), "It stopped with exit code 1.");
+        assert_eq!(stop_reason(&[], None), "It stopped unexpectedly.");
+        assert_eq!(stop_reason(&t(&["[stderr] Error: No such container: x"]), Some(1)), "Error: No such container: x");
     }
 
     #[test]

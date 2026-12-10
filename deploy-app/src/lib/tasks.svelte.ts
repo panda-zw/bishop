@@ -41,20 +41,37 @@ export interface Task {
   bishopError: BishopError | null;
   startedAt: number;
   finishedAt: number | null;
+  /// When the task last printed anything.
+  lastOutputAt: number;
+  /// The quiet spell the user chose to keep waiting through (its
+  /// lastOutputAt), so the "may be stuck" warning doesn't come straight back.
+  waitedThrough: number | null;
 }
 
 type TaskSeed = Omit<
   Task,
   "id" | "streamId" | "status" | "exitCode" | "lines" | "bishopError" | "startedAt" | "finishedAt"
+  | "lastOutputAt" | "waitedThrough"
 >;
 
 const MAX_LINES = 5000;
+
+/// A deploy or setup step that prints nothing for this long may be stuck:
+/// typically an image upload that stalled on a slow connection, which can
+/// hang for a long time without failing. Long enough that a big layer on a
+/// slow but working link (which also prints nothing) doesn't trip it.
+export const STALL_AFTER_MS = 8 * 60_000;
 
 function createTasks() {
   const state = $state({
     items: [] as Task[],
     activeId: null as string | null,
+    /// Ticks while tasks run, so "quiet for" times and stall warnings update.
+    now: Date.now(),
   });
+  let clock: ReturnType<typeof setInterval> | null = null;
+  /// Tasks the user has already been notified about as possibly stuck.
+  const stallNotified = new Set<string>();
 
   /// task id -> detach function for every listener registered for its stream.
   const listeners = new Map<string, () => void>();
@@ -70,6 +87,38 @@ function createTasks() {
     const t = state.items.find(x => x.id === id);
     if (!t) return;
     pushCapped(t.lines, [line], MAX_LINES);
+    t.lastOutputAt = Date.now();
+  }
+
+  function quietMs(t: Task): number {
+    return Math.max(0, state.now - t.lastOutputAt);
+  }
+
+  function isStalled(t: Task): boolean {
+    return t.status === "running"
+      && (t.kind === "deploy" || t.kind === "step")
+      && t.waitedThrough !== t.lastOutputAt
+      && quietMs(t) >= STALL_AFTER_MS;
+  }
+
+  function tick() {
+    state.now = Date.now();
+    const running = state.items.filter(t => t.status === "running");
+    for (const t of running) {
+      if (!isStalled(t)) { stallNotified.delete(t.id); continue; }
+      if (stallNotified.has(t.id)) continue;
+      stallNotified.add(t.id);
+      const mins = Math.round(quietMs(t) / 60_000);
+      const title = `${t.title} may be stuck`;
+      const body = `No new output for ${mins} minutes. Open Bishop to keep waiting, or stop and retry.`;
+      void api.monitorAlert(title, body).then(shown => { if (!shown) toast.warn(title, body); }, () => toast.warn(title, body));
+    }
+    if (running.length === 0 && clock) { clearInterval(clock); clock = null; }
+  }
+
+  function startClock() {
+    state.now = Date.now();
+    if (!clock) clock = setInterval(tick, 15_000);
   }
 
   function updateStatus(id: string, status: TaskStatus, code: number | null) {
@@ -103,8 +152,11 @@ function createTasks() {
       bishopError: null,
       startedAt: Date.now(),
       finishedAt: null,
+      lastOutputAt: Date.now(),
+      waitedThrough: null,
     };
     state.items = [...state.items, task];
+    startClock();
     return task;
   }
 
@@ -158,6 +210,22 @@ function createTasks() {
     setTimeout(check, 400);
   }
 
+  /// Stop a running task now (no question asked). Detaches the listeners so
+  /// a late event from the dying process can't flip the status back.
+  async function stopNow(id: string): Promise<boolean> {
+    const cur = byId(id);
+    if (!cur || cur.status !== "running") return false; // finished while the dialog was open
+    try {
+      if (cur.kind === "deploy") await api.cancelDeploy(cur.streamId);
+      else if (cur.kind === "check") await api.cancelHealthCheck(cur.streamId);
+      else if (cur.kind === "step") await api.cancelCliStep(cur.streamId);
+    } catch {}
+    detach(id);
+    updateStatus(id, "cancelled", null);
+    return true;
+  }
+
+
   const self = {
     get items() { return state.items; },
     get activeId() { return state.activeId; },
@@ -210,16 +278,50 @@ function createTasks() {
         destructive: true,
       });
       if (!ok) return false;
-      const cur = byId(id);
-      if (!cur || cur.status !== "running") return false; // finished while the dialog was open
-      try {
-        if (cur.kind === "deploy") await api.cancelDeploy(cur.streamId);
-        else if (cur.kind === "check") await api.cancelHealthCheck(cur.streamId);
-        else if (cur.kind === "step") await api.cancelCliStep(cur.streamId);
-      } catch {}
-      detach(id);
-      updateStatus(id, "cancelled", null);
-      return true;
+      return stopNow(id);
+    },
+
+    /// How long a running task has printed nothing for.
+    quietMs,
+    /// True when a running deploy or step has printed nothing for a long
+    /// time and the user hasn't chosen to keep waiting.
+    isStalled,
+
+    /// Hide the "may be stuck" warning until the task prints again.
+    keepWaiting(id: string) {
+      const t = byId(id);
+      if (t) t.waitedThrough = t.lastOutputAt;
+    },
+
+    /// Stop a deploy that looks stuck and start the same deploy again. The
+    /// finished build steps are cached, so the retry is usually quick.
+    async stopAndRetry(id: string): Promise<boolean> {
+      const t = byId(id);
+      if (!t || t.status !== "running" || t.kind !== "deploy") return false;
+      const ok = await confirmDialog.ask({
+        title: `Stop and retry "${t.title}"?`,
+        message: "Bishop stops this deploy and starts it again. Steps that already finished are reused, so the retry is usually quick. If the deploy was partway through updating the server, the retry finishes the job.",
+        confirmLabel: "Stop and retry",
+        cancelLabel: "Keep waiting",
+      });
+      if (!ok) return false;
+      const { projectPath, env } = t;
+      const wasOpen = state.activeId === id;
+      if (!(await stopNow(id))) return false;
+      // The old run frees its slot only once its process has exited (up to a
+      // few seconds after the stop); try again until it has.
+      for (let i = 0; i < 20; i++) {
+        try {
+          const next = await self.startDeploy(projectPath, env);
+          if (!wasOpen) state.activeId = null;
+          return !!next;
+        } catch (e) {
+          if (!String(e).includes("already running")) { toast.error("Couldn't restart the deploy", String(e)); return false; }
+          await new Promise(r => setTimeout(r, 1000));
+        }
+      }
+      toast.error("Couldn't restart the deploy", "The stopped deploy is still shutting down. Try again in a moment.");
+      return false;
     },
 
     async startDeploy(projectPath: string, env: string): Promise<string> {

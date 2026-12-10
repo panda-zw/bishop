@@ -3,6 +3,7 @@
 /// things that need attention.
 
 import { api } from "./api";
+import { SvelteSet } from "svelte/reactivity";
 import { serviceContainers } from "./containers";
 import { app } from "./stores.svelte";
 import { network } from "./network.svelte";
@@ -171,7 +172,12 @@ function createMonitor() {
   /// Apps Bishop has seen running at least once (kept between launches).
   /// An app that never came up, such as one that was never deployed or was
   /// stopped long before Bishop watched it, isn't "down": no alert for it.
-  const everUp = new Set<string>(loadEverUp());
+  const everUp = new SvelteSet<string>(loadEverUp());
+
+  /// Has this app ever worked: seen running by Bishop, or deployed successfully?
+  function hasRun(key: string, lastDeploy: DeployRow | null): boolean {
+    return everUp.has(key) || lastDeploy?.status === "success";
+  }
   try { alertsOn = localStorage.getItem(ALERTS_KEY) !== "0"; } catch {}
   const alertsState = $state({ on: alertsOn });
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -263,8 +269,6 @@ function createMonitor() {
     for (const a of self.apps) {
       if (a.tone !== "err" || badServers.has(a.server)) continue;
       if (tasks.isDeploying(a.project.path, a.env.name)) continue;
-      const key = `${a.project.path}\n${a.env.name}`;
-      if (!everUp.has(key) && a.lastDeploy?.status !== "success") continue;
       const name = `${a.project.name} / ${a.env.name}`;
       out.push({ key: `app:${a.project.path}\n${a.env.name}`, title: `${name} is down`, body: `${a.status}. Open Bishop's Monitoring page for details.`, recovered: `${name} is back up` });
     }
@@ -384,7 +388,15 @@ function createMonitor() {
         const srv = state.servers[server];
         const cs = (srv?.snapshot?.containers ?? []).filter(c => belongsTo(c, env.app_name));
         const lastDeploy = state.lastDeploys[envKey(project.path, env.name)] ?? null;
-        const { tone, status } = appStatus(srv, cs, lastDeploy !== null);
+        let { tone, status } = appStatus(srv, cs, lastDeploy !== null);
+        // An app that has never worked isn't "down": it's grey on the
+        // Monitoring page, not a problem, and sends no alert. Server-level
+        // problems (unreachable, Docker) still count.
+        const serverOk = !!srv?.snapshot && !srv.error && srv.snapshot.docker_ok;
+        if (tone === "err" && serverOk && !hasRun(`${project.path}\n${env.name}`, lastDeploy)) {
+          tone = "muted";
+          status = "Not running";
+        }
         return {
           project, env, server, containers: cs, tone, status,
           cpuPct: cpuShare(sum(cs.map(c => c.cpu_pct)), srv?.snapshot?.cores ?? null),

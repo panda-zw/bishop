@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { parseAnsi, stripAnsi } from "../ansi";
   import { api, openStream, onLogLine, onLogEnd, type OpenedStream } from "../api";
   import { explainError } from "../errors";
   import { pushCapped } from "../lines";
@@ -50,7 +51,7 @@
   const shown = $derived.by(() => {
     if (!filter.trim()) return lines;
     const q = filter.toLowerCase();
-    return lines.filter(l => l.toLowerCase().includes(q));
+    return lines.filter(l => stripAnsi(l).toLowerCase().includes(q));
   });
 
   function onScroll() {
@@ -213,7 +214,7 @@
           {#if parts.ts}
             <span class="text-muted shrink-0 select-none">{parts.ts}</span>
           {/if}
-          <span class="{wrap ? 'whitespace-pre-wrap break-all' : 'whitespace-pre'}">{parts.body}</span>
+          <span class="{wrap ? 'whitespace-pre-wrap break-all' : 'whitespace-pre'}">{#each parseAnsi(parts.body) as seg, j (j)}{#if seg.cls || seg.color || seg.bold || seg.dim}<span class="{seg.cls ?? ''} {seg.bold ? 'font-semibold' : ''} {seg.dim ? 'opacity-70' : ''}" style={seg.color ? `color:${seg.color}` : undefined}>{seg.text}</span>{:else}{seg.text}{/if}{/each}</span>
         </div>
       {/each}
     {/if}

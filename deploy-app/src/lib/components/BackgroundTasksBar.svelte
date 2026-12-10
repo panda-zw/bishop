@@ -17,6 +17,7 @@
   );
 
   function dotCls(t: Task) {
+    if (tasks.isStalled(t))      return "bg-warn";
     if (t.status === "running")  return "bg-warn animate-pulse";
     if (t.status === "success")  return "bg-ok";
     if (t.status === "failed")   return "bg-err";
@@ -47,10 +48,16 @@
           aria-label="Open {t.title}"
         >
           <div class="text-xs font-medium truncate">{t.title}</div>
-          <div class="text-[10px] text-muted font-mono truncate">
-            {t.status === "running" ? "running" : t.status === "success" ? "done" : t.status}
-            · {elapsed(t)}
-          </div>
+          {#if tasks.isStalled(t)}
+            <div class="text-[10px] text-warn truncate">
+              No output for {Math.round(tasks.quietMs(t) / 60_000)} min · may be stuck
+            </div>
+          {:else}
+            <div class="text-[10px] text-muted font-mono truncate">
+              {t.status === "running" ? "running" : t.status === "success" ? "done" : t.status}
+              · {elapsed(t)}
+            </div>
+          {/if}
         </button>
         {#if t.status === "running"}
           <button

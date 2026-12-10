@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { stripAnsi } from "../ansi";
   import { tasks, type Task } from "../tasks.svelte";
   import Modal from "./Modal.svelte";
   import Button from "./ui/Button.svelte";
@@ -18,8 +19,7 @@
 
   let viewport: HTMLDivElement | null = $state(null);
   let shouldAutoscroll = $state(true);
-  const ansiRe = /\x1b\[[0-9;]*m/g;
-  function clean(line: string) { return line.replace(ansiRe, ""); }
+  function clean(line: string) { return stripAnsi(line); }
 
   function onScroll() {
     if (!viewport) return;
@@ -65,6 +65,23 @@
       </span>
       <span class="text-muted font-mono">{t.commandLine}</span>
     </div>
+    {#if tasks.isStalled(t)}
+      <div class="mx-5 mt-3 rounded-md border border-warn/40 bg-warn/10 px-3 py-2.5 text-xs" role="status">
+        <div class="font-medium text-warn">No new output for {Math.round(tasks.quietMs(t) / 60_000)} minutes. This may be stuck.</div>
+        <p class="mt-0.5 text-muted">
+          Usually an image upload that stalled on a slow or dropped connection; it can hang like this without ever failing.
+          A big upload on a slow link can also go quiet for a while, so it may still finish.
+        </p>
+        <div class="mt-2 flex flex-wrap gap-2">
+          {#if t.kind === "deploy"}
+            <Button size="sm" onclick={() => tasks.stopAndRetry(t.id)}>Stop and retry</Button>
+          {:else}
+            <Button size="sm" variant="outline" onclick={() => tasks.cancel(t.id)}>Stop</Button>
+          {/if}
+          <Button size="sm" variant="ghost" onclick={() => tasks.keepWaiting(t.id)}>Keep waiting</Button>
+        </div>
+      </div>
+    {/if}
     {#if t.description}
       <div class="px-5 pt-3 text-xs text-muted">{t.description}</div>
     {/if}
