@@ -993,10 +993,11 @@ REDIS_PASSWORD=${RD_PASS}
 EOF
   chmod 600 /opt/shared/.env
 
+  # Not printed: this output ends up in terminals, CI logs and Bishop's
+  # deploy history.
   echo ""
-  warn "IMPORTANT — save these credentials:"
-  echo "  Postgres admin: ${PG_PASS}"
-  echo "  Redis:          ${RD_PASS}"
+  info "Generated the Postgres admin and Redis passwords."
+  echo "  They're stored on the server in /opt/shared/.env (readable by root only)."
   echo ""
 fi
 
@@ -1225,7 +1226,7 @@ cmd_setup_app() {
       # Check cache for previously entered value
       local cached
       cached=$(cache_get "$key")
-      value=$(prompt_default "$desc" "$cached")
+      value=$(prompt_default "$desc" "$cached" "$(secret_flag "$key")")
     fi
     if [ -n "$value" ]; then
       # Quote values with special shell characters
@@ -1543,7 +1544,12 @@ cmd_deploy() {
     local gh_token
     gh_token=$(prompt_cached "GHCR_TOKEN" "GitHub token (with read:packages scope)")
     if [ -n "$gh_user" ] && [ -n "$gh_token" ]; then
-      remote "echo '${gh_token}' | docker login ghcr.io -u '${gh_user}' --password-stdin"
+      require_valid_github_user "$gh_user"
+      # The token goes over ssh's stdin, not the command line, where it
+      # would show up in the server's process list and shell logs.
+      printf '%s\n' "$gh_token" \
+        | remote "docker login ghcr.io -u $(printf '%q' "$gh_user") --password-stdin" \
+        || error "docker login ghcr.io failed on the server. Check the GitHub username and token."
       info "Server logged in to GHCR"
     else
       warn "Skipping GHCR login — pull may fail if image is private"
@@ -1675,6 +1681,7 @@ cmd_setup_github() {
 
   local gh_user
   gh_user=$(prompt_required_cached "GHCR_USER" "Your GitHub username")
+  require_valid_github_user "$gh_user"
 
   local gh_token
   gh_token=$(prompt_required_cached "GHCR_TOKEN" "Paste your GitHub token")
@@ -1724,8 +1731,8 @@ cmd_setup_github() {
       servers_done="${servers_done}${server_key};"
 
       info "Logging in on ${server_key}..."
-      if ssh -q -o ConnectTimeout=5 "${server_key}" \
-        "echo '${gh_token}' | docker login ghcr.io -u '${gh_user}' --password-stdin" 2>/dev/null; then
+      if printf '%s\n' "$gh_token" | ssh -q -o ConnectTimeout=5 "${server_key}" \
+        "docker login ghcr.io -u $(printf '%q' "$gh_user") --password-stdin" 2>/dev/null; then
         info "  ${server_key} — success"
       else
         warn "  ${server_key} — failed (check SSH access)"

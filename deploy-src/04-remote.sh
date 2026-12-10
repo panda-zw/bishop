@@ -34,6 +34,14 @@ valid_remote_part() {
   return 0
 }
 
+# GitHub usernames: letters, digits and hyphens.
+require_valid_github_user() {
+  case "$1" in
+    ""|-*|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-]*)
+      error "Invalid GitHub username '$1'. It can only contain letters, digits and hyphens." ;;
+  esac
+}
+
 # Usage: require_valid_remote_part <label> <value> <where>
 require_valid_remote_part() {
   valid_remote_part "$2" \

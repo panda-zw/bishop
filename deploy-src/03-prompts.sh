@@ -13,29 +13,64 @@ cache_file_path() {
   printf '%s' "${CACHE_DIR}/${env}"
 }
 
+# Keys whose values are secrets: typed without echo, never written to the
+# cache and never printed back.
+is_secret_key() {
+  case "$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')" in
+    *PASSWORD*|*SECRET*|*TOKEN*|*KEY*) return 0 ;;
+  esac
+  return 1
+}
+
+# The cache is private to this user and kept out of git: .deploy/ is usually
+# committed, so .deploy/.gitignore excludes cache/.
+cache_prepare_dir() {
+  mkdir -p "$CACHE_DIR"
+  chmod 700 "$CACHE_DIR" 2>/dev/null || true
+  local gitignore
+  gitignore="$(dirname "$CACHE_DIR")/.gitignore"
+  if ! grep -qxF 'cache/' "$gitignore" 2>/dev/null; then
+    if [ ! -f "$gitignore" ]; then
+      echo "# Written by ./deploy: answers remembered between runs stay on this machine" > "$gitignore"
+    fi
+    echo "cache/" >> "$gitignore"
+  fi
+}
+
 cache_get() {
   local key="$1"
   local cache_file
   cache_file=$(cache_file_path) || return 0
   if [ -f "$cache_file" ]; then
+    chmod 600 "$cache_file" 2>/dev/null || true
     # `|| true`: a key that isn't cached yet is not an error (pipefail + set -e
     # would otherwise abort the caller).
     grep "^${key}=" "$cache_file" 2>/dev/null | head -1 | cut -d'=' -f2- || true
   fi
 }
 
+# Remember a value for next time. Secret keys are not stored; setting one
+# removes any copy an older version of this script left behind.
 cache_set() {
   local key="$1"
   local value="$2"
   local cache_file
   cache_file=$(cache_file_path) || return 0
-  mkdir -p "$CACHE_DIR"
-  # Remove old entry, append new
-  if [ -f "$cache_file" ]; then
-    grep -v "^${key}=" "$cache_file" > "${cache_file}.tmp" 2>/dev/null || true
-    mv "${cache_file}.tmp" "$cache_file"
-  fi
-  echo "${key}=${value}" >> "$cache_file"
+  cache_prepare_dir
+  local tmp="${cache_file}.tmp"
+  (
+    umask 077
+    if [ -f "$cache_file" ]; then
+      grep -v "^${key}=" "$cache_file" > "$tmp" 2>/dev/null || true
+    else
+      : > "$tmp"
+    fi
+    if ! is_secret_key "$key"; then
+      printf '%s=%s\n' "$key" "$value" >> "$tmp"
+    fi
+  )
+  mv "$tmp" "$cache_file"
+  chmod 600 "$cache_file"
 }
 
 # ---------------------------------------------------------------------------
@@ -72,12 +107,25 @@ no_input() {
 
 # Ask once. Prints the answer, or the default when the answer is empty.
 # Returns 1 when there is no input at all (end of stdin).
-# Usage: _prompt <text> [default]
+# With "secret", input isn't echoed and a default shows as [saved].
+# Usage: _prompt <text> [default] [secret]
 _prompt() {
-  local text="$1" default="${2:-}" result="" rc=0
+  local text="$1" default="${2:-}" secret="${3:-}" result="" rc=0
   local label="${CYAN}[?]${NC} ${text}"
-  [ -n "$default" ] && label="${label} [${default}]"
-  read -rp "$(echo -e "${label}: ")" result || rc=$?
+  if [ -n "$default" ]; then
+    if [ -n "$secret" ]; then
+      label="${label} [saved]"
+    else
+      label="${label} [${default}]"
+    fi
+  fi
+  if [ -n "$secret" ]; then
+    read -rsp "$(echo -e "${label}: ")" result || rc=$?
+    # The newline the user typed wasn't echoed either.
+    if [ -t 0 ]; then echo "" >&2; fi
+  else
+    read -rp "$(echo -e "${label}: ")" result || rc=$?
+  fi
   if [ "$rc" -ne 0 ] && [ -z "$result" ]; then
     printf '%s\n' "$default"
     return 1
@@ -85,8 +133,14 @@ _prompt() {
   printf '%s\n' "${result:-$default}"
 }
 
+# Usage: prompt_default <text> [default] [secret]
 prompt_default() {
-  _prompt "$1" "${2:-}" || true
+  _prompt "$1" "${2:-}" "${3:-}" || true
+}
+
+# "secret" when KEY looks like a secret, else empty (for the prompt helpers).
+secret_flag() {
+  if is_secret_key "$1"; then echo secret; fi
 }
 
 # Prompt with cache — checks cache for previous value, saves result
@@ -105,23 +159,24 @@ prompt_cached() {
   cached=$(cache_get "$key")
   local default="${cached:-$fallback}"
   local result
-  result=$(prompt_default "$prompt" "$default")
+  result=$(prompt_default "$prompt" "$default" "$(secret_flag "$key")")
   if [ -n "$result" ]; then
     cache_set "$key" "$result"
   fi
   printf '%s\n' "$result"
 }
 
-# Usage: prompt_required <text> [default] [key]
-# key only names the DEPLOY_ENV_<key> variable in the error on end of input.
+# Usage: prompt_required <text> [default] [key] [secret]
+# key names the DEPLOY_ENV_<key> variable in the error on end of input.
 prompt_required() {
   local prompt="$1"
   local default="${2:-}"
   local key="${3:-}"
+  local secret="${4:-}"
   local result=""
   while [ -z "$result" ]; do
     # At end of input the default (if any) is the answer.
-    if ! result=$(_prompt "$prompt" "$default"); then
+    if ! result=$(_prompt "$prompt" "$default" "$secret"); then
       [ -n "$result" ] || no_input "$key" "$prompt"
     fi
     if [ -z "$result" ]; then
@@ -141,7 +196,7 @@ prompt_required_cached() {
   if [ -z "$result" ]; then
     local cached
     cached=$(cache_get "$key")
-    result=$(prompt_required "$prompt" "${cached:-$fallback}" "$key") || exit 1
+    result=$(prompt_required "$prompt" "${cached:-$fallback}" "$key" "$(secret_flag "$key")") || exit 1
   fi
   cache_set "$key" "$result"
   printf '%s\n' "$result"
