@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type {
+import type { ServerSnapshot, SamplePoint,
   Project, Container, EnvLine, DeployDone, DeployRow, StreamEnd,
   TerminalTarget, SavedHost, SshConfigHost, BishopError,
 } from "./types";
@@ -55,6 +55,10 @@ export const api = {
     invoke<string>("start_metrics", { projectPath, env, streamId }),
   stopMetrics: (streamId: string) =>
     invoke<void>("stop_metrics", { streamId }),
+  monitorServer: (projectPath: string, env: string) =>
+    invoke<ServerSnapshot>("monitor_server", { projectPath, env }),
+  monitorHistory: (server: string, container?: string | null, hours?: number) =>
+    invoke<SamplePoint[]>("monitor_history", { server, container: container ?? null, hours: hours ?? null }),
   testSsh: (user: string, host: string, port?: number | null, identityFile?: string | null) =>
     invoke<SshTestResult>("test_ssh", { user, host, port: port ?? undefined, identityFile: identityFile || undefined }),
   cloneSample: (destParent: string, folderName: string) =>

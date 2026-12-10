@@ -36,6 +36,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "deploys_actor_id",
         run: deploys_actor_id,
     },
+    Migration {
+        version: 3,
+        name: "metric_samples",
+        run: metric_samples,
+    },
 ];
 
 pub fn run(conn: &Connection) -> Result<()> {
@@ -137,6 +142,28 @@ fn initial_schema(conn: &Connection) -> rusqlite::Result<()> {
 /// Adds actor_id for team-mode-later. See principle #5 in ROADMAP.md.
 fn deploys_actor_id(conn: &Connection) -> rusqlite::Result<()> {
     add_column_if_missing(conn, "deploys", "actor_id", "TEXT")
+}
+
+/// Monitoring readings, one row per server (container = '') or container
+/// per minute. Kept for 24 hours; see `Db::record_samples`.
+fn metric_samples(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS metric_samples (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            at TEXT NOT NULL,
+            server TEXT NOT NULL,
+            container TEXT NOT NULL DEFAULT '',
+            cpu_pct REAL,
+            mem_pct REAL,
+            mem_bytes REAL,
+            disk_pct REAL
+        );
+        CREATE INDEX IF NOT EXISTS metric_samples_series
+            ON metric_samples(server, container, at);
+        CREATE INDEX IF NOT EXISTS metric_samples_at ON metric_samples(at);
+        "#,
+    )
 }
 
 #[cfg(test)]

@@ -136,6 +136,7 @@ pub fn run() {
         .manage(StepStreams::default())
         .manage(TerminalSessions::default())
         .manage(MetricsStreams::default())
+        .manage(commands::monitor::MonitorState::default())
         .invoke_handler(tauri::generate_handler![
             commands::projects::list_projects,
             commands::projects::add_project,
@@ -160,6 +161,8 @@ pub fn run() {
             commands::terminal::term_close,
             commands::metrics::start_metrics,
             commands::metrics::stop_metrics,
+            commands::monitor::monitor_server,
+            commands::monitor::monitor_history,
             commands::onepassword::op_status,
             commands::onepassword::op_read,
             commands::init_project::init_project,

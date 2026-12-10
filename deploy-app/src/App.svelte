@@ -1,6 +1,8 @@
 <script lang="ts">
   import Sidebar from "./lib/components/Sidebar.svelte";
   import Dashboard from "./lib/components/Dashboard.svelte";
+  import MonitorPage from "./lib/components/MonitorPage.svelte";
+  import { monitor } from "./lib/monitor.svelte";
   import CommandPalette from "./lib/components/CommandPalette.svelte";
   import SettingsModal from "./lib/components/SettingsModal.svelte";
   import InitWizard from "./lib/components/InitWizard.svelte";
@@ -72,6 +74,7 @@
         toast.error("Couldn't read your projects", app.loadError ?? undefined);
       }
       app.probeAll();
+      monitor.start();
       probeHandle = setInterval(() => { if (shouldPoll()) void app.probeAll(); }, 30000);
       const onVisible = () => { if (shouldPoll()) void app.probeAll(); };
       document.addEventListener("visibilitychange", onVisible);
@@ -152,6 +155,7 @@
     if (k === "j") { e.preventDefault(); terminals.toggle(); return; }
     if (k === "b") { e.preventDefault(); app.toggleSidebar(); return; }
     if (k === "\\") { e.preventDefault(); terminals.toggleMaximize(); return; }
+    if (k === "0") { e.preventDefault(); app.openMonitor(); return; }
 
     // Everything below acts on the dashboard — don't hijack real text fields.
     if (isTextEntry(e.target as HTMLElement | null)) return;
@@ -211,6 +215,7 @@
     }
 
     out.push(
+      { id: "monitor", label: "Monitoring: all apps and servers", hint: "⌘0", group: "app", run: () => app.openMonitor() },
       { id: "settings", label: "Settings", group: "app", run: () => dashActions.openSettings() },
       { id: "init", label: "Set up a project", group: "app", run: () => dashActions.openInit() },
       { id: "onboarding", label: "Take the guided tour", group: "app", run: () => { dashActions.showOnboarding = true; } },
@@ -275,7 +280,11 @@
   <Sidebar />
   <main class="flex-1 flex flex-col overflow-hidden min-w-0">
     <div class="flex-1 flex flex-col overflow-hidden min-h-0 {terminals.maximized && terminals.open ? 'hidden' : ''}">
-      <Dashboard />
+      {#if app.view === "monitor"}
+        <MonitorPage />
+      {:else}
+        <Dashboard />
+      {/if}
     </div>
     <TerminalPanel />
   </main>

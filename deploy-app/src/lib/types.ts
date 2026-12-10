@@ -119,3 +119,43 @@ export interface SshConfigHost {
   identity_file?: string | null;
   proxy_jump?: string | null;
 }
+
+/// One container's state and usage, from `monitor_server`.
+export interface ContainerStat {
+  name: string;
+  project: string | null;
+  service: string | null;
+  state: string;
+  status: string;
+  health: string | null;
+  cpu_pct: number | null;
+  mem_bytes: number | null;
+  mem_limit_bytes: number | null;
+  mem_pct: number | null;
+}
+
+/// One reading of a server: its own usage plus all its containers.
+export interface ServerSnapshot {
+  /// `user@host`; the key for this server's stored history.
+  server: string;
+  at: string;
+  cpu_pct: number | null;
+  cores: number | null;
+  load1: number | null;
+  mem_total_bytes: number | null;
+  mem_used_bytes: number | null;
+  disk_total_bytes: number | null;
+  disk_used_bytes: number | null;
+  uptime_secs: number | null;
+  docker_ok: boolean;
+  containers: ContainerStat[];
+}
+
+/// A stored reading, oldest first. Server rows have disk; container rows don't.
+export interface SamplePoint {
+  at: string;
+  cpu_pct: number | null;
+  mem_pct: number | null;
+  mem_bytes: number | null;
+  disk_pct: number | null;
+}

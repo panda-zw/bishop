@@ -36,6 +36,10 @@ function createAppState() {
     /// Keyed by `${projectPath}::${envName}`.
     envStatuses: {} as Record<string, EnvStatus>,
     sidebarCollapsed: false,
+    /// Which page fills the main area: one environment, or monitoring.
+    view: "env" as "env" | "monitor",
+    /// Monitoring drill-down: the (project, env) shown in detail, if any.
+    monitorFocus: null as { projectPath: string; env: string } | null,
     /// Set when the project list couldn't be read (e.g. a damaged settings file).
     loadError: null as string | null,
   });
@@ -68,6 +72,14 @@ function createAppState() {
 
     get sidebarCollapsed() { return state.sidebarCollapsed; },
 
+    get view() { return state.view; },
+    get monitorFocus() { return state.monitorFocus; },
+    /// Open the monitoring page, optionally drilled into one app.
+    openMonitor(focus: { projectPath: string; env: string } | null = null) {
+      state.view = "monitor";
+      state.monitorFocus = focus;
+    },
+
     get loadError() { return state.loadError; },
 
     // ---- methods ----
@@ -75,6 +87,7 @@ function createAppState() {
     /// environment; pass `envName` to pick one explicitly (e.g. the one a
     /// wizard just created).
     selectProject(p: Project, envName?: string) {
+      state.view = "env";
       const same = state.activeProject?.path === p.path;
       state.activeProject = p;
       const wanted = envName ?? (same ? state.activeEnv?.name : undefined);
@@ -100,7 +113,12 @@ function createAppState() {
         const cur = state.activeProject;
         if (cur) {
           const fresh = list.find(p => p.path === cur.path);
-          if (fresh) self.selectProject(fresh);
+          if (fresh) {
+            // Refreshing the list must not pull the user off the monitoring page.
+            const view = state.view;
+            self.selectProject(fresh);
+            state.view = view;
+          }
         }
         return true;
       } catch (e) {
@@ -136,6 +154,7 @@ function createAppState() {
     },
 
     selectEnv(e: Environment) {
+      state.view = "env";
       state.activeEnv = e;
     },
 

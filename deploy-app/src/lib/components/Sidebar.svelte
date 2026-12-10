@@ -7,6 +7,10 @@
   import { terminals } from "../terminals.svelte";
   import Button from "./ui/Button.svelte";
   import { onMount } from "svelte";
+  import { monitor } from "../monitor.svelte";
+
+  const issueCount = $derived(monitor.issues.length);
+  const issueTone = $derived(monitor.issues.some(i => i.tone === "err") ? "err" : "warn");
 
   let hostsExpanded = $state(true);
   let editingHostId = $state<string | null>(null);
@@ -71,8 +75,24 @@
     </div>
 
     <nav class="flex-1 overflow-auto py-2 flex flex-col items-center gap-1">
+      <button
+        class="relative w-8 h-8 inline-flex items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50
+          {app.view === 'monitor' ? 'bg-secondary text-foreground' : 'text-muted hover:text-foreground hover:bg-secondary/60'}"
+        onclick={() => app.openMonitor()}
+        title={issueCount ? `Monitoring: ${issueCount} need${issueCount === 1 ? "s" : ""} attention` : "Monitoring"}
+        aria-label={issueCount ? `Monitoring, ${issueCount} need attention` : "Monitoring"}
+        aria-current={app.view === "monitor" ? "page" : undefined}
+      >
+        <svg viewBox="0 0 16 16" class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M1.5 8.5h3l2-5 3 9 2-4h3"/>
+        </svg>
+        {#if issueCount > 0}
+          <span class="absolute top-1 right-1 w-1.5 h-1.5 rounded-full {issueTone === 'err' ? 'bg-err' : 'bg-warn'}" aria-hidden="true"></span>
+        {/if}
+      </button>
+      <div class="w-6 h-px bg-border my-1"></div>
       {#each app.projects as project (project.path)}
-        {@const isActive = app.activeProject?.path === project.path}
+        {@const isActive = app.view === "env" && app.activeProject?.path === project.path}
         <button
           class="w-8 h-8 inline-flex items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50
             {isActive ? 'bg-secondary text-foreground' : 'text-muted hover:text-foreground hover:bg-secondary/60'}"
@@ -169,6 +189,28 @@
     </button>
   </div>
 
+  <div class="px-2 pt-3">
+    <button
+      class="w-full flex items-center gap-2 px-2 py-1.5 rounded-md text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50
+        {app.view === 'monitor' ? 'bg-secondary text-foreground font-semibold' : 'text-foreground/90 hover:bg-secondary/60'}"
+      onclick={() => app.openMonitor()}
+      aria-current={app.view === "monitor" ? "page" : undefined}
+      title="All apps and servers at a glance (⌘0)"
+    >
+      <svg viewBox="0 0 16 16" class="w-3.5 h-3.5 text-muted shrink-0" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M1.5 8.5h3l2-5 3 9 2-4h3"/>
+      </svg>
+      <span class="flex-1 text-left">Monitoring</span>
+      {#if issueCount > 0}
+        <span
+          class="min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-semibold tabular-nums inline-flex items-center justify-center
+            {issueTone === 'err' ? 'bg-err/15 text-err' : 'bg-warn/15 text-warn'}"
+          aria-label="{issueCount} item{issueCount === 1 ? '' : 's'} need attention"
+        >{issueCount}</span>
+      {/if}
+    </button>
+  </div>
+
   <div class="px-3 pt-4 pb-2">
     <div class="text-[10px] font-semibold uppercase tracking-widest text-muted">Projects</div>
   </div>
@@ -180,7 +222,7 @@
       <div class="mb-1 group/project relative">
         <button
           class="w-full flex items-center gap-2 px-2 py-1.5 rounded-md transition-colors text-left
-            {isActiveProject ? 'bg-secondary' : 'hover:bg-secondary/60'}
+            {isActiveProject && app.view === 'env' ? 'bg-secondary' : 'hover:bg-secondary/60'}
             focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
           onclick={() => app.selectProject(project)}
           aria-expanded={isActiveProject}
@@ -223,7 +265,7 @@
           <ul class="mt-1 ml-[14px] border-l border-border/70 pl-2 space-y-px py-0.5">
             {#each project.remotes as env (env.name)}
               {@const status = app.statusFor(project.path, env.name)}
-              {@const active = app.activeEnv?.name === env.name}
+              {@const active = app.view === "env" && isActiveProject && app.activeEnv?.name === env.name}
               {@const tip =
                 status === 'up' ? 'running'
                 : status === 'starting' ? 'starting up'

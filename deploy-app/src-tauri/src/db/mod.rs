@@ -16,6 +16,31 @@ use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// Sample times are compared as text, so they always use this one fixed,
+/// sortable form: `2026-12-10T12:00:00Z`.
+fn sample_time(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// One reading to store. `container` is "" for the server itself.
+#[derive(Debug, Clone, Default)]
+pub struct Sample {
+    pub container: String,
+    pub cpu_pct: Option<f64>,
+    pub mem_pct: Option<f64>,
+    pub mem_bytes: Option<f64>,
+    pub disk_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SamplePoint {
+    pub at: String,
+    pub cpu_pct: Option<f64>,
+    pub mem_pct: Option<f64>,
+    pub mem_bytes: Option<f64>,
+    pub disk_pct: Option<f64>,
+}
+
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
@@ -131,6 +156,46 @@ impl Db {
             db: Self::from_conn(conn),
             warning: Some(format!("{} Deploys won't be saved to history until Bishop restarts.", reason)),
         }
+    }
+
+    /// Store one round of monitoring readings and drop anything older than
+    /// 24 hours, in one transaction.
+    pub fn record_samples(&self, at: DateTime<Utc>, server: &str, samples: &[Sample]) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut ins = tx.prepare_cached(
+                "INSERT INTO metric_samples (at, server, container, cpu_pct, mem_pct, mem_bytes, disk_pct) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            let at_s = sample_time(at);
+            for s in samples {
+                ins.execute(params![at_s, server, s.container, s.cpu_pct, s.mem_pct, s.mem_bytes, s.disk_pct])?;
+            }
+        }
+        let cutoff = sample_time(at - chrono::Duration::hours(24));
+        tx.execute("DELETE FROM metric_samples WHERE at < ?1", params![cutoff])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Readings for one server (container = "") or one container since `since`, oldest first.
+    pub fn samples(&self, server: &str, container: &str, since: DateTime<Utc>) -> Result<Vec<SamplePoint>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT at, cpu_pct, mem_pct, mem_bytes, disk_pct FROM metric_samples \
+             WHERE server = ?1 AND container = ?2 AND at >= ?3 ORDER BY at ASC",
+        )?;
+        let rows = stmt.query_map(params![server, container, sample_time(since)], |r| {
+            Ok(SamplePoint {
+                at: r.get(0)?,
+                cpu_pct: r.get(1)?,
+                mem_pct: r.get(2)?,
+                mem_bytes: r.get(3)?,
+                disk_pct: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Deploys still marked "running" at startup were cut off when the app
@@ -263,5 +328,22 @@ mod tests {
         assert!(ra.finished_at.is_some());
         assert_eq!(rows.iter().find(|r| r.id == b).unwrap().status, "success");
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn samples_are_stored_per_series_and_pruned_after_a_day() {
+        let db = Db::in_memory("test".into()).db;
+        let now = Utc::now();
+        let old = now - chrono::Duration::hours(30);
+        let server = |cpu: f64| Sample { cpu_pct: Some(cpu), disk_pct: Some(50.0), ..Default::default() };
+        let app = Sample { container: "web-app-1".into(), mem_bytes: Some(1e8), ..Default::default() };
+        db.record_samples(old, "u@h", &[server(1.0)]).unwrap();
+        db.record_samples(now, "u@h", &[server(2.0), app]).unwrap();
+        let since = now - chrono::Duration::hours(48);
+        let srv = db.samples("u@h", "", since).unwrap();
+        assert_eq!(srv.len(), 1, "the 30-hour-old reading is pruned");
+        assert_eq!(srv[0].cpu_pct, Some(2.0));
+        assert_eq!(db.samples("u@h", "web-app-1", since).unwrap()[0].mem_bytes, Some(1e8));
+        assert!(db.samples("other@h", "", since).unwrap().is_empty());
     }
 }
