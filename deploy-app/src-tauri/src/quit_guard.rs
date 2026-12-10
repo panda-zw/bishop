@@ -1,4 +1,6 @@
-//! Ask before quitting mid-deploy, whichever way the quit comes in.
+//! Ask before quitting mid-deploy, whichever way the quit comes in. Also
+//! hooks "Bishop became active" (for opening a clicked notification's
+//! subject; see `commands::monitor::on_app_activated`).
 //!
 //! On macOS, ⌘Q, the app menu's Quit item, the Dock's Quit, AppleScript's
 //! `quit` and logging out all go through `-[NSApplication terminate:]`.
@@ -23,6 +25,12 @@ mod imp {
     /// NSApplicationTerminateReply
     const TERMINATE_CANCEL: usize = 0;
     const TERMINATE_NOW: usize = 1;
+
+    extern "C-unwind" fn did_become_active(_this: *mut AnyObject, _sel: Sel, _note: *mut AnyObject) {
+        if let Some(app) = APP.get() {
+            crate::commands::monitor::on_app_activated(app);
+        }
+    }
 
     extern "C-unwind" fn should_terminate(_this: *mut AnyObject, _sel: Sel, _sender: *mut AnyObject) -> usize {
         match APP.get() {
@@ -58,6 +66,14 @@ mod imp {
                 tracing::info!("quit guard installed");
             } else {
                 tracing::warn!("quit guard: the app delegate already answers applicationShouldTerminate:");
+            }
+            // Also hear when Bishop comes to the front (e.g. a notification
+            // was clicked): v = void return, @ self, : _cmd, @ notification.
+            let imp: Imp = std::mem::transmute(
+                did_become_active as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject),
+            );
+            if !class_addMethod(cls, sel!(applicationDidBecomeActive:), imp, c"v@:@".as_ptr()).as_bool() {
+                tracing::warn!("app delegate already answers applicationDidBecomeActive:");
             }
         }
     }

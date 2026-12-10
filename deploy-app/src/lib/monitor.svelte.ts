@@ -3,6 +3,7 @@
 /// things that need attention.
 
 import { api } from "./api";
+import { listen } from "@tauri-apps/api/event";
 import { SvelteSet } from "svelte/reactivity";
 import { serviceContainers } from "./containers";
 import { app } from "./stores.svelte";
@@ -10,7 +11,7 @@ import { network } from "./network.svelte";
 import { explainError } from "./errors";
 import { tasks } from "./tasks.svelte";
 import { toast } from "./toast.svelte";
-import type { ContainerStat, DeployRow, Environment, Project, ServerSnapshot } from "./types";
+import type { AlertTarget, ContainerStat, DeployRow, Environment, Project, ServerSnapshot } from "./types";
 
 /// A problem must show up on this many checks in a row before it alerts, so a
 /// single dropped connection or a container mid-restart stays quiet.
@@ -26,7 +27,7 @@ function loadEverUp(): string[] {
 }
 
 /// Something worth interrupting for, identified by `key` so it alerts once.
-interface Alertable { key: string; title: string; body: string; recovered: string }
+interface Alertable { key: string; title: string; body: string; recovered: string; target: AlertTarget }
 
 /// Poll intervals: quick while someone is looking at the monitoring page.
 const FAST_MS = 15_000;
@@ -255,14 +256,14 @@ function createMonitor() {
     for (const srv of Object.values(state.servers)) {
       if (srv.error) {
         badServers.add(srv.key);
-        out.push({ key: `reach:${srv.key}`, title: `Can't reach ${srv.host}`, body: `${srv.error} Apps on this server may be down.`, recovered: `${srv.host} is reachable again` });
+        out.push({ key: `reach:${srv.key}`, title: `Can't reach ${srv.host}`, body: `${srv.error} Apps on this server may be down.`, recovered: `${srv.host} is reachable again`, target: { kind: "monitor" } });
       } else if (srv.snapshot && !srv.snapshot.docker_ok) {
         badServers.add(srv.key);
-        out.push({ key: `docker:${srv.key}`, title: `Docker stopped on ${srv.host}`, body: "Bishop can't list containers there. Apps on this server may be down.", recovered: `Docker is responding on ${srv.host} again` });
+        out.push({ key: `docker:${srv.key}`, title: `Docker stopped on ${srv.host}`, body: "Bishop can't list containers there. Apps on this server may be down.", recovered: `Docker is responding on ${srv.host} again`, target: { kind: "monitor" } });
       }
       const d = srv.snapshot ? diskPct(srv.snapshot) : null;
       if (d !== null && d >= LIMITS.disk[1]) {
-        out.push({ key: `disk:${srv.key}`, title: `${srv.host} disk is ${fmtPct(d)} full`, body: "Deploys and databases fail when the disk fills up. Free some space soon.", recovered: `${srv.host} has disk space again (${fmtPct(d)})` });
+        out.push({ key: `disk:${srv.key}`, title: `${srv.host} disk is ${fmtPct(d)} full`, body: "Deploys and databases fail when the disk fills up. Free some space soon.", recovered: `${srv.host} has disk space again (${fmtPct(d)})`, target: { kind: "monitor" } });
       }
     }
     rememberRunningApps();
@@ -270,7 +271,7 @@ function createMonitor() {
       if (a.tone !== "err" || badServers.has(a.server)) continue;
       if (tasks.isDeploying(a.project.path, a.env.name)) continue;
       const name = `${a.project.name} / ${a.env.name}`;
-      out.push({ key: `app:${a.project.path}\n${a.env.name}`, title: `${name} is down`, body: `${a.status}. Open Bishop's Monitoring page for details.`, recovered: `${name} is back up` });
+      out.push({ key: `app:${a.project.path}\n${a.env.name}`, title: `${name} is down`, body: `${a.status}. Open Bishop's Monitoring page for details.`, recovered: `${name} is back up`, target: { kind: "app", projectPath: a.project.path, env: a.env.name } });
     }
     return out;
   }
@@ -308,9 +309,21 @@ function createMonitor() {
     return "healthy"; // reach: it answered
   }
 
-  async function tell(title: string, body: string, tone: "error" | "success") {
+  function openTarget(t: AlertTarget) {
+    if (t.kind === "task") {
+      if (tasks.byId(t.id)) tasks.show(t.id);
+      return;
+    }
+    if (t.kind === "app" && app.projects.some(p => p.path === t.projectPath && p.remotes.some(r => r.name === t.env))) {
+      app.openMonitor({ projectPath: t.projectPath, env: t.env });
+      return;
+    }
+    app.openMonitor();
+  }
+
+  async function tell(title: string, body: string, tone: "error" | "success", target: AlertTarget) {
     let shown = false;
-    try { shown = await api.monitorAlert(title, body); } catch {}
+    try { shown = await api.monitorAlert(title, body, target); } catch {}
     // Bishop is in front (or the notification failed): say it in the app.
     if (!shown) {
       if (tone === "error") toast.error(title, body);
@@ -326,7 +339,7 @@ function createMonitor() {
       streak.set(a.key, n);
       if (n >= ALERT_AFTER && !alerted.has(a.key)) {
         alerted.set(a.key, a);
-        if (alertsState.on) void tell(a.title, a.body, "error");
+        if (alertsState.on) void tell(a.title, a.body, "error", a.target);
       }
     }
     for (const key of [...streak.keys()]) if (!seen.has(key)) streak.delete(key);
@@ -335,7 +348,7 @@ function createMonitor() {
       const v = verdict(key);
       if (v === "unknown") continue; // e.g. the app's server is unreachable: no news yet
       alerted.delete(key);
-      if (v === "healthy" && alertsState.on) void tell(a.recovered, "Bishop's latest check found it working.", "success");
+      if (v === "healthy" && alertsState.on) void tell(a.recovered, "Bishop's latest check found it working.", "success", a.target);
     }
   }
 
@@ -374,6 +387,8 @@ function createMonitor() {
       void tick();
       // Speed up as soon as the window comes back or the page opens.
       document.addEventListener("visibilitychange", () => { if (!document.hidden) schedule(); });
+      // Back in Bishop from a notification: open what it was about.
+      void listen<AlertTarget>("monitor:open-alert", (e) => openTarget(e.payload));
     },
 
     /// Poll now (e.g. on opening the page or pressing Refresh), then keep the rhythm.

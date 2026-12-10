@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { ServerSnapshot, SamplePoint,
+import type { AlertTarget, ServerSnapshot, SamplePoint,
   Project, Container, EnvLine, DeployDone, DeployRow, StreamEnd,
   TerminalTarget, SavedHost, SshConfigHost, BishopError,
 } from "./types";
@@ -57,8 +57,9 @@ export const api = {
     invoke<void>("stop_metrics", { streamId }),
   monitorServer: (projectPath: string, env: string) =>
     invoke<ServerSnapshot>("monitor_server", { projectPath, env }),
-  monitorAlert: (title: string, body: string) =>
-    invoke<boolean>("monitor_alert", { title, body }),
+  /// target: what to open if the user comes back to Bishop from the notification.
+  monitorAlert: (title: string, body: string, target?: AlertTarget) =>
+    invoke<boolean>("monitor_alert", { title, body, target: target ?? null }),
   monitorHistory: (server: string, container?: string | null, hours?: number) =>
     invoke<SamplePoint[]>("monitor_history", { server, container: container ?? null, hours: hours ?? null }),
   testSsh: (user: string, host: string, port?: number | null, identityFile?: string | null) =>

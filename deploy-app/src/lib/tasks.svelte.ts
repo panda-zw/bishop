@@ -111,7 +111,7 @@ function createTasks() {
       const mins = Math.round(quietMs(t) / 60_000);
       const title = `${t.title} may be stuck`;
       const body = `No new output for ${mins} minutes. Open Bishop to keep waiting, or stop and retry.`;
-      void api.monitorAlert(title, body).then(shown => { if (!shown) toast.warn(title, body); }, () => toast.warn(title, body));
+      void api.monitorAlert(title, body, { kind: "task", id: t.id }).then(shown => { if (!shown) toast.warn(title, body); }, () => toast.warn(title, body));
     }
     if (running.length === 0 && clock) { clearInterval(clock); clock = null; }
   }

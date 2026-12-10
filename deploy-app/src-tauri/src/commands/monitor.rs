@@ -326,8 +326,14 @@ pub fn monitor_history(
 /// Alert the user about a monitoring change. When Bishop is the window in
 /// front this does nothing and returns false, so the page shows its own
 /// message instead; otherwise it posts a macOS notification and returns true.
+///
+/// `target` is where the notification leads (opaque to Rust: the page knows
+/// what it means). macOS gives no reliable click callback for these
+/// notifications, but clicking one brings Bishop to the front, so the next
+/// time Bishop becomes active (see [`on_app_activated`]) the page is sent
+/// there.
 #[tauri::command]
-pub fn monitor_alert(app: tauri::AppHandle, title: String, body: String) -> bool {
+pub fn monitor_alert(app: tauri::AppHandle, title: String, body: String, target: Option<serde_json::Value>) -> bool {
     use tauri::Manager;
     use tauri_plugin_notification::NotificationExt;
     let in_front = app
@@ -343,7 +349,33 @@ pub fn monitor_alert(app: tauri::AppHandle, title: String, body: String) -> bool
         tracing::warn!("monitoring notification failed: {}", e);
         return false;
     }
+    if let Some(target) = target {
+        *PENDING_OPEN.lock() = Some((std::time::Instant::now(), target));
+    }
     true
+}
+
+/// The latest notification's target, until Bishop is next brought forward.
+static PENDING_OPEN: Mutex<Option<(std::time::Instant, serde_json::Value)>> = Mutex::new(None);
+
+/// Coming back within this long after a notification opens what it was about;
+/// later than that, it's probably no longer what the user came for.
+const OPEN_WITHIN: Duration = Duration::from_secs(30 * 60);
+
+/// Bishop became the active app. If a notification was posted since it was
+/// last in front, show the window and tell the page to open its subject.
+pub fn on_app_activated(app: &tauri::AppHandle) {
+    use tauri::Emitter;
+    let pending = PENDING_OPEN.lock().take();
+    tracing::debug!(pending = pending.is_some(), "Bishop became active");
+    let Some((at, target)) = pending else { return };
+    if at.elapsed() > OPEN_WITHIN {
+        return;
+    }
+    crate::tray::show_window(app);
+    if let Err(e) = app.emit("monitor:open-alert", target) {
+        tracing::warn!("couldn't open the alert's subject: {}", e);
+    }
 }
 
 #[cfg(test)]

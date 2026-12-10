@@ -42,6 +42,12 @@ export interface Environment {
   app_dir: string;
 }
 
+/// Where a notification leads when the user comes back to Bishop from it.
+export type AlertTarget =
+  | { kind: "app"; projectPath: string; env: string }
+  | { kind: "monitor" }
+  | { kind: "task"; id: string };
+
 export interface Container {
   name: string;
   state: string;           // "running" | "restarting" | "exited" | "created"
