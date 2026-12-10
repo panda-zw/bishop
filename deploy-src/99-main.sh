@@ -1103,9 +1103,22 @@ cmd_setup_app() {
 
   info "Using template: ${env_example}"
 
-  local db_pass=$(openssl rand -base64 32 | tr -d '/+=' | head -c 32)
   local db_user="${APP_NAME//-/_}"
   local db_name="${APP_NAME//-/_}"
+  local app_name_upper
+  app_name_upper=$(echo "$APP_NAME" | tr '[:lower:]' '[:upper:]' | tr '-' '_')
+
+  # Re-running setup-app must keep the database password the app already
+  # uses: reuse it from the app's .env (or the shared .env) when it's there.
+  # The role's password is set to db_pass below either way, so the two can't
+  # drift apart.
+  local db_pass=""
+  db_pass=$(remote "{ grep -h '^DB_PASSWORD=' ${APP_DIR}/.env; grep -h '^${app_name_upper}_DB_PASSWORD=' /opt/shared/.env; } 2>/dev/null | head -1 | cut -d= -f2- | tr -d \"\\\"'\"" || true)
+  if ! printf '%s' "$db_pass" | grep -qE '^[A-Za-z0-9_-]{16,}$'; then
+    db_pass=$(openssl rand -base64 32 | tr -d '/+=' | head -c 32)
+  else
+    info "Reusing the existing database password"
+  fi
 
   # Build .env
   ENV_CONTENT=$(cat "$env_example")
@@ -1245,10 +1258,6 @@ cmd_setup_app() {
   local tmp_env=$(mktemp)
   echo "$ENV_CONTENT" > "$tmp_env"
 
-  # Uppercase app name for env var prefix
-  local app_name_upper
-  app_name_upper=$(echo "$APP_NAME" | tr '[:lower:]' '[:upper:]' | tr '-' '_')
-
   # Create directories and upload .env
   remote "mkdir -p ${APP_DIR} ${DATA_DIR}"
   scp -q "$tmp_env" "${SSH_USER}@${SSH_HOST}:${APP_DIR}/.env"
@@ -1257,11 +1266,15 @@ cmd_setup_app() {
 
   # Create database
   info "Creating database..."
-  remote "set -a && source /opt/shared/.env && set +a && docker exec -i shared-postgres psql -U \"\$POSTGRES_ADMIN_USER\" -d postgres" <<EOSQL
+  # ON_ERROR_STOP: without it psql exits 0 on SQL errors and setup-app
+  # reported success with no database.
+  remote "set -a && source /opt/shared/.env && set +a && docker exec -i shared-postgres psql -v ON_ERROR_STOP=1 -U \"\$POSTGRES_ADMIN_USER\" -d postgres" <<EOSQL || error "Creating the database failed. See the psql output above."
 DO \$\$
 BEGIN
     IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '${db_user}') THEN
         CREATE ROLE ${db_user} WITH LOGIN PASSWORD '${db_pass}';
+    ELSE
+        ALTER ROLE ${db_user} WITH LOGIN PASSWORD '${db_pass}';
     END IF;
 END
 \$\$;
@@ -1270,8 +1283,9 @@ WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '${db_name}')\\gexec
 GRANT ALL PRIVILEGES ON DATABASE ${db_name} TO ${db_user};
 EOSQL
 
-  # Save DB creds to shared env
-  remote "grep -q '^${app_name_upper}_DB_USER' /opt/shared/.env 2>/dev/null || cat >> /opt/shared/.env <<< '
+  # Save DB creds to the shared env, replacing any earlier entry for this app
+  # (it used to be skipped when present, leaving a stale password).
+  remote "sed -i -e '/^# --- ${APP_NAME} ---\$/d' -e '/^${app_name_upper}_DB_\(USER\|PASSWORD\|NAME\)=/d' /opt/shared/.env && cat >> /opt/shared/.env <<< '
 # --- ${APP_NAME} ---
 ${app_name_upper}_DB_USER=${db_user}
 ${app_name_upper}_DB_PASSWORD=${db_pass}
