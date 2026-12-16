@@ -81,6 +81,10 @@ function createTerminals() {
   /// tab id -> stream id of a PTY that's being started. Lets closeTab kill a
   /// PTY whose start() hasn't resolved yet.
   const connecting = new Map<string, string>();
+  /// Ids of tabs that were closed. Deliberately NOT reactive: a pane's
+  /// teardown sees $state as it was before the change that removed it (so
+  /// `tabs` still lists the closed tab there), but it can read this.
+  const closedIds = new Set<string>();
 
   try {
     const v = Number(localStorage.getItem("bishop-terminal-height"));
@@ -273,6 +277,7 @@ function createTerminals() {
     closeTab(id: string) {
       const tab = state.tabs.find(t => t.id === id);
       if (!tab) return;
+      closedIds.add(id);
 
       state.tabs = state.tabs.filter(t => t.id !== id);
       if (state.activeId === id) {
@@ -292,6 +297,26 @@ function createTerminals() {
         api.termClose(pending).catch(() => {});
       }
       api.clearScrollback(scrollbackKeyFor(tab)).catch(() => {});
+    },
+
+    /// True once closeTab has run for this tab. Safe to call from a pane's
+    /// teardown, unlike reading `tabs` there (see closedIds).
+    wasClosed(id: string): boolean {
+      return closedIds.has(id);
+    },
+
+    /// Move a tab to `toIndex` (its position after the move). Panes follow
+    /// the tab order in split layouts.
+    moveTab(id: string, toIndex: number) {
+      const from = state.tabs.findIndex(t => t.id === id);
+      if (from < 0) return;
+      const to = Math.max(0, Math.min(state.tabs.length - 1, toIndex));
+      if (to === from) return;
+      const next = [...state.tabs];
+      const [moved] = next.splice(from, 1);
+      next.splice(to, 0, moved);
+      state.tabs = next;
+      persistTabs();
     },
 
     /// Ask the mounted TerminalTab to start a fresh session for a tab whose

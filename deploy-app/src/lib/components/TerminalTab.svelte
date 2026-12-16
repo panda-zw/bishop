@@ -27,9 +27,6 @@
   let seenReconnectKey = 0;
   let destroyed = false;
 
-  /// Inline preview cap — emitting an iTerm2 escape for a 50 MB image can
-  /// stall xterm for seconds. The file still gets saved/uploaded at full size.
-  const MAX_INLINE_PREVIEW_BYTES = 5 * 1024 * 1024;
   /// Drop/paste hard cap. Checked from File.size BEFORE reading anything, so a
   /// huge file never gets encoded or sent across IPC.
   const MAX_FILE_BYTES = 50 * 1024 * 1024;
@@ -164,12 +161,16 @@
     });
     fit = new FitAddon();
     term.loadAddon(fit);
-    // Inline image rendering for pasted/dropped images (iTerm2 + Sixel + Kitty).
-    // Dropping an image into the tab emits an iTerm2 escape after the file path
-    // so the user gets a visual confirmation above their command line.
+    // Shows images that programs print (imgcat, Sixel, Kitty).
     try { term.loadAddon(new ImageAddon()); } catch {}
     term.open(container);
     try { fit.fit(); } catch {}
+
+    // Capture phase, so it runs before xterm's own textarea handles the paste.
+    // With files on the clipboard we upload them instead; plain text pastes
+    // carry on to xterm as usual. Registered now, not after the history
+    // replay below, so an early paste isn't pasted as text.
+    container.addEventListener("paste", handlePaste, { capture: true });
 
     // Returning false hands the key event back to the page, where App.svelte's
     // window handler sees it. Only ⌘ (never Ctrl) is claimed.
@@ -220,12 +221,6 @@
     ro.observe(container);
 
     saveHandle = setInterval(flushScrollback, 15000);
-
-    // Paste handler has to run at capture phase so it fires before xterm's
-    // internal textarea consumes the event. When the clipboard holds files,
-    // we preventDefault + stopPropagation and upload ourselves; otherwise we
-    // no-op and xterm's text-paste path runs as usual.
-    container.addEventListener("paste", handlePaste, { capture: true });
 
     seenReconnectKey = terminals.byId(tab.id)?.reconnectKey ?? 0;
     ready = true;
@@ -339,34 +334,15 @@
     return `'${s.split("'").join("'\\''")}'`;
   }
 
-  function extToMime(name: string): string {
-    const ext = name.split(".").pop()?.toLowerCase() ?? "";
-    if (ext === "png") return "image/png";
-    if (ext === "jpg" || ext === "jpeg") return "image/jpeg";
-    if (ext === "gif") return "image/gif";
-    if (ext === "webp") return "image/webp";
-    return "application/octet-stream";
-  }
-
-  /// Emit an iTerm2 inline-image escape into the LOCAL xterm (not the PTY).
-  /// The remote/local shell never sees this — only xterm's ImageAddon renders
-  /// it, giving the user a thumbnail preview above their typed command.
-  function previewImageLocally(name: string, b64Data: string, size: number) {
-    if (!term || size > MAX_INLINE_PREVIEW_BYTES) return;
-    const b64Name = btoa(unescape(encodeURIComponent(name)));
-    const esc =
-      `\x1b]1337;File=name=${b64Name};size=${size};` +
-      `inline=1;height=auto;width=auto;preserveAspectRatio=1:${b64Data}\x07\r\n`;
-    term.write(esc);
-  }
-
-  /// Types `paths` into the PTY as space-separated shell-quoted args. No
-  /// trailing newline — the user reviews and presses Enter themselves.
-  function typePathsIntoShell(paths: string[]) {
-    const cur = terminals.byId(tab.id);
-    if (!cur?.streamId) return;
-    const joined = paths.map(shellQuote).join(" ");
-    api.termWrite(cur.streamId, bytesToB64(new TextEncoder().encode(joined))).catch((e) => console.error("type", e));
+  /// Put `paths` on the command line as shell-quoted args, as a paste: when
+  /// the program running there asked for bracketed paste (shells, editors,
+  /// Claude Code and other TUIs), xterm wraps it so the program knows it was
+  /// pasted, e.g. Claude Code attaches a pasted image path as an image.
+  /// A trailing space keeps a second upload from gluing onto the first path.
+  /// No newline: the user reviews and presses Enter themselves.
+  function pastePaths(paths: string[]) {
+    if (!term || !terminals.byId(tab.id)?.streamId) return;
+    term.paste(paths.map(shellQuote).join(" ") + " ");
   }
 
   function fmtMB(bytes: number): string {
@@ -404,37 +380,57 @@
           ? await api.pasteFileLocal(b64, filename)
           : await api.pasteFileRemote(tab.target, b64, filename);
         paths.push(path);
-
-        const mime = file.type || extToMime(filename);
-        if (mime.startsWith("image/")) previewImageLocally(filename, b64, file.size);
-        toast.success("Saved", path);
+        toast.success(`Uploaded ${filename}`, path);
       } catch (e) {
         toast.error(`Couldn't upload ${filename}`, explainError(e).message);
       } finally {
         toast.dismiss(progress);
       }
     }
-    if (paths.length > 0) typePathsIntoShell(paths);
+    if (paths.length > 0) pastePaths(paths);
+  }
+
+  /// Only claim drags that carry files; text and tab drags pass through.
+  function hasFiles(e: DragEvent): boolean {
+    return !!e.dataTransfer && Array.from(e.dataTransfer.types).includes("Files");
+  }
+
+  /// Enter/leave fire for every child the pointer crosses, so count them: the
+  /// pane is left when the count gets back to zero.
+  let dragDepth = 0;
+  function handleDragEnter(e: DragEvent) {
+    if (!hasFiles(e)) return;
+    dragDepth++;
+    dropActive = true;
   }
 
   function handleDragOver(e: DragEvent) {
-    if (!e.dataTransfer) return;
-    // Only claim the event when actual files are being dragged — plain
-    // text/URL drags stay with xterm's default behavior.
-    const hasFiles = Array.from(e.dataTransfer.items).some(i => i.kind === "file");
-    if (!hasFiles) return;
+    if (!hasFiles(e) || !e.dataTransfer) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = "copy";
     dropActive = true;
   }
 
   function handleDragLeave(e: DragEvent) {
-    // Fires when the pointer leaves the entire pane, not child elements.
-    if (e.currentTarget === e.target) dropActive = false;
+    if (!hasFiles(e)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) dropActive = false;
   }
 
+  // A drag that ends anywhere else (dropped outside, Esc) never sends this
+  // pane a leave for every enter, so clear the overlay when any drag ends.
+  function resetDrag() { dragDepth = 0; dropActive = false; }
+  onMount(() => {
+    window.addEventListener("drop", resetDrag);
+    window.addEventListener("dragend", resetDrag);
+    return () => {
+      window.removeEventListener("drop", resetDrag);
+      window.removeEventListener("dragend", resetDrag);
+    };
+  });
+
   async function handleDrop(e: DragEvent) {
-    dropActive = false;
+    resetDrag();
     if (!e.dataTransfer) return;
     const files = Array.from(e.dataTransfer.files);
     if (files.length === 0) return;
@@ -466,14 +462,19 @@
     if (saveHandle) clearInterval(saveHandle);
     if (resizeTimer) clearTimeout(resizeTimer);
     if (container) container.removeEventListener("paste", handlePaste, { capture: true } as EventListenerOptions);
-    // Detach Tauri listeners so they don't fire into a disposed xterm.
-    // The backend PTY stays alive — only `terminals.closeTab` kills it.
-    const current = terminals.byId(tab.id);
-    try { current?.unlistenOut?.(); } catch {}
-    try { current?.unlistenExit?.(); } catch {}
-    if (current) terminals.updateTab(tab.id, { unlistenOut: null, unlistenExit: null });
-    void flushScrollback();
-    term?.dispose();
+    // Never write to the store here. A teardown sees $state as it was before
+    // the change that removed this pane, so `terminals.tabs` still lists a
+    // tab that was just closed; updating it wrote the closed tab straight
+    // back, leaving it in the tab bar.
+    if (!terminals.wasClosed(tab.id)) {
+      // Unmounted without being closed: stop output landing in a disposed
+      // xterm, and keep the history. (closeTab does both itself, and deletes
+      // the saved history, so saving it again here would leave it on disk.)
+      try { tab.unlistenOut?.(); } catch {}
+      try { tab.unlistenExit?.(); } catch {}
+      void flushScrollback();
+    }
+    try { term?.dispose(); } catch {}
     term = null;
   });
 
@@ -485,6 +486,7 @@
   class="relative group h-full w-full modal-sunken p-2"
   class:hidden={!active}
   class:drop-active={dropActive}
+  ondragenter={handleDragEnter}
   ondragover={handleDragOver}
   ondragleave={handleDragLeave}
   ondrop={handleDrop}

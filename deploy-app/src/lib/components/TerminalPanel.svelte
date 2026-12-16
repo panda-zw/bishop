@@ -29,6 +29,14 @@
     const tabs = terminals.tabs;
     if (tabs.length < 2) return;
     const i = tabs.findIndex(t => t.id === terminals.activeId);
+    // ⌥⇧← / ⌥⇧→ moves the selected tab instead of selecting another.
+    if (e.altKey && e.shiftKey && i >= 0) {
+      e.preventDefault();
+      const id = tabs[i].id;
+      terminals.moveTab(id, i + (e.key === "ArrowRight" ? 1 : -1));
+      queueMicrotask(() => document.getElementById(`term-tab-${id}`)?.focus());
+      return;
+    }
     const next = tabs[(i + (e.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length];
     e.preventDefault();
     terminals.setActive(next.id);
@@ -41,6 +49,39 @@
     if (e.key === "ArrowUp") { e.preventDefault(); terminals.setPanelHeight(terminals.panelHeight + step); }
     else if (e.key === "ArrowDown") { e.preventDefault(); terminals.setPanelHeight(terminals.panelHeight - step); }
   }
+
+  // ---- reordering tabs by dragging ----
+  const TAB_MIME = "application/x-bishop-tab";
+  let draggingTabId = $state<string | null>(null);
+  /// Where the dragged tab would land: before or after this tab.
+  let dropAt = $state<{ id: string; side: "before" | "after" } | null>(null);
+
+  function onTabDragStart(e: DragEvent, id: string) {
+    if (!e.dataTransfer) return;
+    e.dataTransfer.setData(TAB_MIME, id);
+    e.dataTransfer.effectAllowed = "move";
+    draggingTabId = id;
+  }
+  function onTabDragOver(e: DragEvent, id: string) {
+    if (!draggingTabId) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    dropAt = { id, side: e.clientX < r.left + r.width / 2 ? "before" : "after" };
+  }
+  function onTabDrop(e: DragEvent) {
+    e.preventDefault();
+    const moving = draggingTabId;
+    const at = dropAt;
+    endTabDrag();
+    if (!moving || !at || at.id === moving) return;
+    const tabs = terminals.tabs;
+    const from = tabs.findIndex(t => t.id === moving);
+    let to = tabs.findIndex(t => t.id === at.id) + (at.side === "after" ? 1 : 0);
+    if (from < to) to -= 1; // indices shift once the tab is taken out
+    terminals.moveTab(moving, to);
+  }
+  function endTabDrag() { draggingTabId = null; dropAt = null; }
 
   let pickerOpen = $state(false);
   let layoutMenuOpen = $state(false);
@@ -204,10 +245,23 @@
     <div class="flex items-center gap-0.5 flex-1 overflow-x-auto" role="tablist" aria-label="Terminal sessions" tabindex="-1" onkeydown={onTabsKey}>
       {#each terminals.tabs as tab (tab.id)}
         {@const active = tab.id === terminals.activeId}
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div
-          class="group flex items-center gap-2 h-7 pl-2.5 pr-1 rounded-md text-xs transition-colors shrink-0
-            {active ? 'bg-secondary text-foreground' : 'text-muted hover:text-foreground hover:bg-secondary/60'}"
+          class="group relative flex items-center gap-2 h-7 pl-2.5 pr-1 rounded-md text-xs transition-colors shrink-0
+            {active ? 'bg-secondary text-foreground' : 'text-muted hover:text-foreground hover:bg-secondary/60'}
+            {draggingTabId === tab.id ? 'opacity-50' : ''}"
+          draggable={renamingId !== tab.id}
+          ondragstart={(e) => onTabDragStart(e, tab.id)}
+          ondragover={(e) => onTabDragOver(e, tab.id)}
+          ondrop={onTabDrop}
+          ondragend={endTabDrag}
         >
+          {#if dropAt?.id === tab.id && draggingTabId && draggingTabId !== tab.id}
+            <span
+              class="pointer-events-none absolute top-1 bottom-1 w-0.5 rounded-full bg-accent {dropAt.side === 'before' ? '-left-0.5' : '-right-0.5'}"
+              aria-hidden="true"
+            ></span>
+          {/if}
           <button
             type="button"
             role="tab"
@@ -217,7 +271,7 @@
             class="flex items-center gap-2 min-w-0 rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
             onclick={() => terminals.setActive(tab.id)}
             ondblclick={() => startRename(tab.id, tab.label)}
-            title={`${tab.subtitle}  ·  double-click to rename`}
+            title={`${tab.subtitle}  ·  double-click to rename, drag (or ⌥⇧← ⌥⇧→) to reorder`}
           >
             <span class="w-1.5 h-1.5 rounded-full shrink-0 {statusDot(tab.status)}" aria-hidden="true"></span>
             <span class="sr-only">({statusText(tab.status)})</span>
